@@ -24,7 +24,7 @@ from django.contrib.auth.hashers import make_password, check_password
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
-from .billing import PLAN, administrator_ids, count_administrator_mirrors, count_administrator_sites, get_user_plan_limits
+from .billing import PLAN, administrator_ids, count_administrator_mirrors, count_administrator_sites, get_user_plan_limits, get_user_plan
 from s3_config import upload_file_to_s3, delete_file_from_s3
 
 MENU_ARTWORK_VERSION = 2
@@ -637,7 +637,23 @@ class Administrator(APIView):
             user = get_administrator(request.data.get('login_key'))
             if not user:
                 return Response({'status_text': 'Please sign in.', 'status_code': 401}, status=401)
-            return Response({'status_code': 200, 'plan_active': plan_is_active(user), 'subscription': user.get('subscription', {})})
+            admin_id = user.get('_id')
+            limits = get_user_plan_limits(user)
+            sites_count = count_administrator_sites(admin_id)
+            mirrors_count = count_administrator_mirrors(admin_id)
+            total_contents_count = content_collection.count_documents({'administrator_id': {'$in': administrator_ids(admin_id)}})
+            return Response({
+                'status_code': 200,
+                'plan_active': plan_is_active(user),
+                'subscription': user.get('subscription', {}),
+                'plan': get_user_plan(user),
+                'limits': limits,
+                'usage': {
+                    'sites': sites_count,
+                    'mirrors': mirrors_count,
+                    'contents': total_contents_count,
+                }
+            })
 
         elif service == 'GetMenuTemplates':
             ensure_menu_templates()
@@ -1177,35 +1193,62 @@ class Administrator(APIView):
             login_key = request.data.get('login_key')
             administrator = get_administrator(login_key)
             if not administrator:
-                return Response({'status_text': 'ok', 'status_code': 200, 'data': []})
+                return Response({'status_text': 'ok', 'status_code': 200, 'data': [], 'limits': {'max_mirrors': 1}, 'limit_reached': False})
             
             administrator_id = administrator.get('_id')
+            limits = get_user_plan_limits(administrator)
+            total_mirrors = count_administrator_mirrors(administrator_id)
             MyMirrors = mirror_collection.find({
                 'administrator_id': {'$in': [administrator_id, str(administrator_id), ObjectId(administrator_id)]}
             })
             MyMirrors_list = [format_mirror_doc(mirror) for mirror in MyMirrors]
-            return Response({'status_text': 'Mirrors fetched Successfully', 'status_code': 200, 'data': MyMirrors_list})
+            return Response({
+                'status_text': 'Mirrors fetched Successfully',
+                'status_code': 200,
+                'data': MyMirrors_list,
+                'limits': limits,
+                'mirrors_count': total_mirrors,
+                'max_mirrors': limits.get('max_mirrors', 1),
+                'limit_reached': total_mirrors >= limits.get('max_mirrors', 1)
+            })
 
         elif service == 'GetMySiteMirrors':
             login_key = request.data.get('login_key')
             site_id = request.data.get('site_id')
             administrator = get_administrator(login_key)
             if not administrator:
-                return Response({'status_text': 'ok', 'status_code': 200, 'data': []})
+                return Response({'status_text': 'ok', 'status_code': 200, 'data': [], 'limits': {'max_mirrors': 1}, 'limit_reached': False})
             
             administrator_id = administrator.get('_id')
+            limits = get_user_plan_limits(administrator)
+            total_mirrors = count_administrator_mirrors(administrator_id)
             query = {
                 'administrator_id': {'$in': [administrator_id, str(administrator_id), ObjectId(administrator_id)]}
             }
             if site_id:
                 try:
-                    query['site_id'] = {'$in': [site_id, ObjectId(site_id)]}
+                    site_obj_id = ObjectId(site_id)
                 except Exception:
-                    query['site_id'] = site_id
+                    site_obj_id = site_id
+                query['site_id'] = {'$in': [site_obj_id, str(site_obj_id)]}
 
             MyMirrors = mirror_collection.find(query)
             MyMirrors_list = [format_mirror_doc(mirror) for mirror in MyMirrors]
-            return Response({'status_text': 'Mirrors fetched Successfully', 'status_code': 200, 'data': MyMirrors_list})
+            site_mirrors_count = len(MyMirrors_list)
+            max_per_site = limits.get('mirrors_per_site', 1)
+            max_total = limits.get('max_mirrors', 1)
+            limit_reached = (total_mirrors >= max_total) or (site_mirrors_count >= max_per_site)
+            return Response({
+                'status_text': 'Mirrors fetched Successfully',
+                'status_code': 200,
+                'data': MyMirrors_list,
+                'limits': limits,
+                'total_mirrors_count': total_mirrors,
+                'site_mirrors_count': site_mirrors_count,
+                'max_mirrors': max_total,
+                'max_mirrors_per_site': max_per_site,
+                'limit_reached': limit_reached
+            })
 
         elif service == 'AssignMirrorToSite':
             login_key = request.data.get('login_key')
@@ -1253,6 +1296,12 @@ class Administrator(APIView):
             content_ids = request.data.get('content_ids', [])
             timeslot_ids = request.data.get('timeslot_ids')
             timeslot_id = request.data.get('timeslot_id')
+            insert_index = request.data.get('insert_index')
+            try:
+                insert_index = int(insert_index) if insert_index is not None else None
+            except (ValueError, TypeError):
+                insert_index = None
+
             if not timeslot_ids:
                 if timeslot_id:
                     timeslot_ids = [timeslot_id]
@@ -1278,6 +1327,7 @@ class Administrator(APIView):
                     updated_contents = list(existing_contents)
                     
                     new_assigned = []
+                    curr_insert = insert_index
                     for cid in content_ids:
                         try:
                             content_object_id = ObjectId(cid)
@@ -1288,8 +1338,20 @@ class Administrator(APIView):
                             continue
                         new_assigned.append(content_object_id)
                         if str(cid) not in existing_str_ids:
-                            updated_contents.append(content_object_id)
+                            if curr_insert is not None and 0 <= curr_insert <= len(updated_contents):
+                                updated_contents.insert(curr_insert, content_object_id)
+                                curr_insert += 1
+                            else:
+                                updated_contents.append(content_object_id)
                             existing_str_ids.add(str(cid))
+                        elif curr_insert is not None:
+                            try:
+                                updated_contents = [c for c in updated_contents if str(c) != str(cid)]
+                                insert_pos = min(curr_insert, len(updated_contents))
+                                updated_contents.insert(insert_pos, content_object_id)
+                                curr_insert += 1
+                            except Exception:
+                                pass
                     
                     limits = get_user_plan_limits(administrator)
                     if limits.get('contents_per_mirror') is not None and len(updated_contents) > limits['contents_per_mirror']:
@@ -1326,9 +1388,16 @@ class Administrator(APIView):
                     for slot in timeslots:
                         if str(slot.get('id')) in timeslot_ids:
                             slot_contents = [str(x) for x in slot.get('contents', [])]
+                            slot_insert = insert_index
                             for ncid in new_assigned:
-                                if str(ncid) not in slot_contents:
-                                    slot_contents.append(str(ncid))
+                                str_ncid = str(ncid)
+                                if str_ncid in slot_contents:
+                                    slot_contents = [x for x in slot_contents if x != str_ncid]
+                                if slot_insert is not None and 0 <= slot_insert <= len(slot_contents):
+                                    slot_contents.insert(slot_insert, str_ncid)
+                                    slot_insert += 1
+                                else:
+                                    slot_contents.append(str_ncid)
                             slot['contents'] = slot_contents
                             matched_any = True
 
@@ -1336,9 +1405,16 @@ class Administrator(APIView):
                         # Fallback to default slot
                         default_slot = next((s for s in timeslots if s.get('is_default') or str(s.get('id')) == 'default'), timeslots[0])
                         d_contents = [str(x) for x in default_slot.get('contents', [])]
+                        d_insert = insert_index
                         for ncid in new_assigned:
-                            if str(ncid) not in d_contents:
-                                d_contents.append(str(ncid))
+                            str_ncid = str(ncid)
+                            if str_ncid in d_contents:
+                                d_contents = [x for x in d_contents if x != str_ncid]
+                            if d_insert is not None and 0 <= d_insert <= len(d_contents):
+                                d_contents.insert(d_insert, str_ncid)
+                                d_insert += 1
+                            else:
+                                d_contents.append(str_ncid)
                         default_slot['contents'] = d_contents
 
                     mirror_collection.update_one(
@@ -1414,39 +1490,6 @@ class Administrator(APIView):
                         }}
                     )
 
-                    # Delete content document since contents belong directly to this mirror
-                    try:
-                        c_id_obj = ObjectId(content_id)
-                    except Exception:
-                        c_id_obj = content_id
-                    content_collection.delete_one({'_id': c_id_obj})
-
-                    # Broadcast reload event to active viewers and Virtual Screen
-                    try:
-                        from app.conductor import get_or_create_conductor
-                        get_or_create_conductor(mirror['_id']).notify_state_change()
-                    except Exception:
-                        pass
-                    try:
-                        from channels.layers import get_channel_layer
-                        from asgiref.sync import async_to_sync
-                        channel_layer = get_channel_layer()
-                        if channel_layer:
-                            msg = {
-                                'type': 'update.mirror',
-                                'data': {
-                                    'service': 'ReloadContents',
-                                    'mirror_id': str(mirror['_id']),
-                                    'timestamp': time.time()
-                                }
-                            }
-                            async_to_sync(channel_layer.group_send)("mirror_group", msg)
-                    except Exception as e:
-                        print("Error broadcasting reload event:", e)
-
-                    return Response({'status_text': 'Content removed successfully', 'status_code': 200, 'timeslots': timeslots})
-                    content_collection.delete_one({'_id': c_id_obj})
-
                     # Broadcast reload event to active viewers and Virtual Screen
                     try:
                         from app.conductor import get_or_create_conductor
@@ -1469,9 +1512,9 @@ class Administrator(APIView):
                             async_to_sync(channel_layer.group_send)("mirror_group", msg)
                             async_to_sync(channel_layer.group_send)(f"mirror_{str(mirror['_id'])}", msg)
                     except Exception as e:
-                        print(f"Error broadcasting ReloadContents on RemoveContent: {e}")
+                        print(f"Error broadcasting reload event: {e}")
 
-                    return Response({'status_text': 'Content removed from mirror successfully', 'status_code': 200})
+                    return Response({'status_text': 'Content removed from mirror successfully', 'status_code': 200, 'timeslots': timeslots})
                 return Response({'status_text': 'Mirror not found', 'status_code': 404}, status=404)
             return Response({'status_text': 'Invalid key, mirror_id, or content_id', 'status_code': 400}, status=400)
 
@@ -1514,6 +1557,7 @@ class Administrator(APIView):
             administrator = get_administrator(login_key)
             if administrator:
                 administrator_id = administrator.get('_id')
+                limits = get_user_plan_limits(administrator)
                 MySites = sites_collection.find({
                     'administrator_id': {'$in': [administrator_id, str(administrator_id), ObjectId(administrator_id)]}
                 })
@@ -1527,8 +1571,16 @@ class Administrator(APIView):
                     if 'site_id' in s:
                         s['site_id'] = str(s['site_id'])
                     MySites_list.append(s)
-                return Response(status=200, data={'status_text': 'ok', 'data': MySites_list})
-            return Response(status=200, data={'status_text': 'ok', 'data': []})
+                max_sites = limits.get('sites', 1)
+                return Response(status=200, data={
+                    'status_text': 'ok',
+                    'data': MySites_list,
+                    'limits': limits,
+                    'sites_count': len(MySites_list),
+                    'max_sites': max_sites,
+                    'limit_reached': len(MySites_list) >= max_sites
+                })
+            return Response(status=200, data={'status_text': 'ok', 'data': [], 'limits': {'sites': 1}, 'limit_reached': False})
                       
         elif service == 'GetMyContents':
             login_key = request.data.get('login_key')
@@ -1569,12 +1621,14 @@ class Administrator(APIView):
             mirror_name = 'Mirror Display'
             mirror_timezone = 'Asia/Kolkata'
             timeslots = []
+            transitions = []
             if mirror:
                 photo_duration = mirror.get('photo_duration', 5)
                 mirror_width = mirror.get('mirror_width', 1920)
                 mirror_height = mirror.get('mirror_height', 1080)
                 mirror_name = mirror.get('mirror_name', 'Mirror Display')
                 mirror_timezone = mirror.get('timezone', 'Asia/Kolkata')
+                transitions = mirror.get('transitions', [])
                 content_durations = mirror.get('content_durations', {})
                 existing_contents = mirror.get('contents', []) if isinstance(mirror.get('contents'), list) else []
                 
@@ -1632,6 +1686,7 @@ class Administrator(APIView):
                 'mirror_name': mirror_name,
                 'timezone': mirror_timezone,
                 'timeslots': timeslots,
+                'transitions': transitions,
                 'data': contents
             })
 
@@ -1765,6 +1820,64 @@ class Administrator(APIView):
                 {'$set': {'timezone': timezone_str, 'last_refresh_timestamp': time.time()}}
             )
             return Response({'status_text': 'Mirror timezone updated', 'status_code': 200, 'timezone': timezone_str})
+
+        elif service in ['UpdateMirrorTransitions', 'SetMirrorTransitions']:
+            login_key = request.data.get('login_key')
+            mirror_id = request.data.get('mirror_id')
+            transitions = request.data.get('transitions', [])
+            administrator = get_administrator(login_key)
+            if not mirror_id or not administrator:
+                return Response({'status_text': 'Unauthorized or missing mirror_id', 'status_code': 400}, status=400)
+            
+            mirror = None
+            try:
+                mirror = mirror_collection.find_one({'_id': ObjectId(mirror_id)})
+            except Exception:
+                mirror = mirror_collection.find_one({'_id': mirror_id})
+            
+            if not mirror:
+                return Response({'status_text': 'Mirror not found', 'status_code': 404}, status=404)
+            
+            clean_transitions = []
+            for t in transitions:
+                if isinstance(t, dict) and t.get('transition_id') and t.get('left_content_id') and t.get('right_content_id'):
+                    clean_transitions.append({
+                        'transition_id': str(t['transition_id']),
+                        'left_content_id': str(t['left_content_id']),
+                        'right_content_id': str(t['right_content_id'])
+                    })
+
+            current_time = time.time()
+            mirror_collection.update_one(
+                {'_id': mirror['_id']},
+                {'$set': {'transitions': clean_transitions, 'last_refresh_timestamp': current_time}}
+            )
+
+            try:
+                from app.conductor import get_or_create_conductor
+                get_or_create_conductor(mirror['_id']).notify_state_change()
+            except Exception:
+                pass
+            try:
+                from channels.layers import get_channel_layer
+                from asgiref.sync import async_to_sync
+                channel_layer = get_channel_layer()
+                if channel_layer:
+                    msg = {
+                        'type': 'update.mirror',
+                        'data': {
+                            'service': 'ReloadContents',
+                            'mirror_id': str(mirror['_id']),
+                            'transitions': clean_transitions,
+                            'timestamp': current_time
+                        }
+                    }
+                    async_to_sync(channel_layer.group_send)("mirror_group", msg)
+                    async_to_sync(channel_layer.group_send)(f"mirror_{str(mirror['_id'])}", msg)
+            except Exception as e:
+                print(f"Error broadcasting transitions update: {e}")
+
+            return Response({'status_text': 'Transitions updated successfully', 'status_code': 200, 'transitions': clean_transitions})
 
         elif service in ['UpdatePhotoSpeed', 'SetPhotoSpeed', 'UpdateMirrorSpeed', 'SetMirrorSpeed']:
             login_key = request.data.get('login_key')
@@ -2711,6 +2824,7 @@ class Mirror(APIView):
                 'active_content_id': mirror.get('active_content_id'),
                 'active_content_index': mirror.get('active_content_index', 0),
                 'sync_timestamp': mirror.get('sync_timestamp', 0),
+                'transitions': mirror.get('transitions', []),
                 'data': content_list
             }, status=200)
 
