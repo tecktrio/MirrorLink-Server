@@ -24,6 +24,7 @@ from django.contrib.auth.hashers import make_password, check_password
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
+from .qr_folders import PRIVATE_SERVICES, manage_folders, public_folder
 from .billing import PLAN, administrator_ids, count_administrator_mirrors, count_administrator_sites, get_user_plan_limits, get_user_plan
 from s3_config import upload_file_to_s3, delete_file_from_s3
 
@@ -535,6 +536,13 @@ class Administrator(APIView):
             # print("Incoming service request:", service, "data:", request.data)
         else:
             return Response({'status_code': 400, 'status_text': 'Required service'}, status=400)
+
+        if service in PRIVATE_SERVICES:
+            login_key = request.data.get('login_key')
+            administrator = get_administrator(login_key) if isinstance(login_key, str) else None
+            return manage_folders(request.data, service, administrator)
+        if service == 'GetPublicQrFolder':
+            return public_folder(request.data.get('folder_id'))
 
         if service == 'login':
             username = (request.data.get('email') or request.data.get('username') or '').lower().strip()
