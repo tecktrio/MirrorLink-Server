@@ -8,7 +8,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from urllib.parse import urlparse
 from bson.objectid import ObjectId
-from app.models import administrators_collection, mirror_collection, content_collection
+from app.models import administrators_collection, mirror_collection
+from app.playlist_content import find_playlist_content
 
 
 class MirrorConductor:
@@ -289,7 +290,7 @@ class MirrorConductor:
             if str(cid) in disabled_set:
                 continue
             try:
-                c_doc = content_collection.find_one({'_id': ObjectId(cid)})
+                c_doc = find_playlist_content(ObjectId(cid), mirror.get('administrator_id'))
                 if c_doc:
                     c = dict(c_doc)
                     for k, v in list(c.items()):

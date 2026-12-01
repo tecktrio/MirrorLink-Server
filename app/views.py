@@ -24,6 +24,7 @@ from django.contrib.auth.hashers import make_password, check_password
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
+from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_as_content
 from .qr_folders import PRIVATE_SERVICES, manage_folders, public_folder
 from .billing import PLAN, administrator_ids, count_administrator_mirrors, count_administrator_sites, get_user_plan_limits, get_user_plan
 from s3_config import upload_file_to_s3, delete_file_from_s3
@@ -424,13 +425,6 @@ def store_menu_artwork(menu, template, administrator_id, menu_id):
             except OSError: pass
 
 
-def menu_template_for(menu):
-    template_id = menu.get('template_id')
-    try: template_id = ObjectId(template_id) if isinstance(template_id, str) and len(template_id) == 24 else template_id
-    except Exception: pass
-    return menu_templates_collection.find_one({'_id': template_id})
-
-
 def cleanup_previous_menu_artwork(url, administrator_id, menu_id, new_url=None):
     if (url and url != new_url and isinstance(url, str)
             and f'/menus/{administrator_id}/{menu_id}/' in url):
@@ -684,8 +678,8 @@ class Administrator(APIView):
 
             for item in menus_collection.find({'administrator_id': administrator['_id']}).sort('updated_at', -1):
                 item = dict(item)
-                item.setdefault('is_active', True)
-                item.setdefault('mirror_ids', [])
+                item.pop('is_active', None)
+                item.pop('mirror_ids', None)
                 # Attach template metadata for instant rendering in list view
                 tpl = templates_lookup.get(str(item.get('template_id')))
                 if tpl:
@@ -698,91 +692,6 @@ class Administrator(APIView):
                 item.pop('image_data', None)
                 menus.append(serialize_doc(item))
             return Response({'status_code': 200, 'data': menus})
-
-        elif service == 'GetMenuShareLink':
-            administrator = get_administrator(request.data.get('login_key'))
-            mirror_id = request.data.get('mirror_id')
-            try:
-                mirror_object_id = ObjectId(mirror_id)
-            except Exception:
-                return Response({'status_code': 400, 'status_text': 'Select a valid mirror.'}, status=400)
-            owner_id = administrator.get('_id') if administrator else None
-            mirror = mirror_collection.find_one({'_id': mirror_object_id, 'administrator_id': owner_id}) if owner_id else None
-            if not mirror:
-                return Response({'status_code': 404, 'status_text': 'Mirror not found.'}, status=404)
-            token = mirror.get('menu_share_token')
-            if not token:
-                token = secrets.token_urlsafe(24)
-                mirror_collection.update_one({'_id': mirror['_id']}, {'$set': {'menu_share_token': token}})
-            return Response({'status_code': 200, 'share_token': token, 'mirror_name': mirror.get('mirror_name', 'Menu')})
-
-        elif service == 'GetPublicMirrorMenus':
-            token = str(request.data.get('share_token') or '')
-            mirror = mirror_collection.find_one({'menu_share_token': token}) if token else None
-            if not mirror:
-                return Response({'status_code': 404, 'status_text': 'This menu QR is unavailable.'}, status=404)
-            mirror_id = str(mirror['_id'])
-            admin_id = mirror.get('administrator_id')
-            public_menus = []
-            ensure_menu_templates()
-            for menu in menus_collection.find({
-                'administrator_id': admin_id,
-                'is_active': {'$ne': False},
-                'mirror_ids': {'$in': [mirror_id, mirror['_id']]},
-            }).sort('updated_at', -1):
-                template = menu_template_for(menu)
-                if not template:
-                    continue
-                if not menu.get('image_data') or menu.get('artwork_version', 0) < MENU_ARTWORK_VERSION:
-                    old_image_url = menu.get('artwork_s3_url') or menu.get('image_url')
-                    artwork = store_menu_artwork(menu, template, admin_id, menu['_id'])
-                    if artwork:
-                        menu['image_data'] = artwork['data']
-                        menu['image_url'] = artwork['data']
-                        menu['artwork_s3_url'] = artwork['url']
-                        menu['artwork_version'] = MENU_ARTWORK_VERSION
-                        menus_collection.update_one({'_id': menu['_id']}, {'$set': {'image_data': artwork['data'], 'image_url': artwork['data'], 'artwork_s3_url': artwork['url'], 'artwork_version': MENU_ARTWORK_VERSION}})
-                        cleanup_previous_menu_artwork(old_image_url, admin_id, menu['_id'], artwork['url'])
-                public_menus.append({'_id': str(menu['_id']), 'title': menu.get('title', 'Menu'), 'image_url': menu.get('image_data') or menu.get('image_url'),
-                                     'html': render_menu_html(menu, template), 'layout': template.get('layout', 'classic'),
-                                     'custom_layout': bool(template.get('custom_layout')), 'orientation': template.get('canvas_orientation', 'portrait'),
-                                     'background': menu.get('data', {}).get('background') if re.fullmatch(r'#[0-9a-fA-F]{6}', str(menu.get('data', {}).get('background', ''))) else template.get('background', '#fff'),
-                                     'accent': menu.get('data', {}).get('accent') if re.fullmatch(r'#[0-9a-fA-F]{6}', str(menu.get('data', {}).get('accent', ''))) else template.get('accent', '#111')})
-            return Response({'status_code': 200, 'mirror_name': mirror.get('mirror_name', 'Menu'), 'data': public_menus})
-
-        elif service == 'SetMenuMirrors':
-            administrator = get_administrator(request.data.get('login_key'))
-            if not administrator:
-                return Response({'status_code': 401, 'status_text': 'Please sign in.'}, status=401)
-            try:
-                menu_id = ObjectId(request.data.get('menu_id'))
-                mirror_id = ObjectId(request.data.get('mirror_id'))
-            except Exception:
-                return Response({'status_code': 400, 'status_text': 'Select a valid menu and mirror.'}, status=400)
-            menu = menus_collection.find_one({'_id': menu_id, 'administrator_id': administrator['_id']})
-            mirror = mirror_collection.find_one({'_id': mirror_id, 'administrator_id': administrator['_id']})
-            if not menu or not mirror:
-                return Response({'status_code': 404, 'status_text': 'Menu or mirror not found.'}, status=404)
-            ids = [str(value) for value in menu.get('mirror_ids', [])]
-            if request.data.get('assigned') and str(mirror_id) not in ids:
-                ids.append(str(mirror_id))
-            elif not request.data.get('assigned'):
-                ids = [value for value in ids if value != str(mirror_id)]
-            menus_collection.update_one({'_id': menu_id}, {'$set': {'mirror_ids': ids, 'updated_at': datetime.now(timezone.utc)}})
-            return Response({'status_code': 200, 'mirror_ids': ids})
-
-        elif service == 'SetMenuActive':
-            administrator = get_administrator(request.data.get('login_key'))
-            if not administrator:
-                return Response({'status_code': 401, 'status_text': 'Please sign in.'}, status=401)
-            try:
-                menu_id = ObjectId(request.data.get('menu_id'))
-            except Exception:
-                return Response({'status_code': 400, 'status_text': 'Invalid menu id.'}, status=400)
-            result = menus_collection.update_one({'_id': menu_id, 'administrator_id': administrator['_id']}, {'$set': {'is_active': bool(request.data.get('is_active')), 'updated_at': datetime.now(timezone.utc)}})
-            if not result.matched_count:
-                return Response({'status_code': 404, 'status_text': 'Menu not found.'}, status=404)
-            return Response({'status_code': 200, 'is_active': bool(request.data.get('is_active'))})
 
         elif service == 'SaveMenuTemplate':
             administrator = get_administrator(request.data.get('login_key'))
@@ -920,19 +829,27 @@ class Administrator(APIView):
                 menus_collection.insert_one({
                     '_id': saved_id,
                     'administrator_id': administrator['_id'], 'template_id': template_id,
-                    'title': menu_title, 'data': menu_data, 'image_url': new_image_url, 'image_data': artwork['data'], 'artwork_s3_url': artwork['url'], 'artwork_version': MENU_ARTWORK_VERSION, 'is_active': True, 'mirror_ids': [], 'created_at': now, 'updated_at': now,
+                    'title': menu_title, 'data': menu_data, 'image_url': new_image_url, 'image_data': artwork['data'], 'artwork_s3_url': artwork['url'], 'artwork_version': MENU_ARTWORK_VERSION, 'created_at': now, 'updated_at': now,
                 })
             return Response({'status_code': 200, 'menu_id': str(saved_id), 'image_url': new_image_url, 'status_text': 'Menu saved.'})
 
         elif service == 'DeleteMenu':
             administrator = get_administrator(request.data.get('login_key'))
+            if not administrator:
+                return Response({'status_code': 401, 'status_text': 'Please sign in.'}, status=401)
             try:
                 menu_id = ObjectId(request.data.get('menu_id'))
             except Exception:
                 return Response({'status_code': 400, 'status_text': 'Invalid menu id.'}, status=400)
-            result = menus_collection.delete_one({'_id': menu_id, 'administrator_id': administrator['_id'] if administrator else None})
+            result = menus_collection.delete_one({'_id': menu_id, 'administrator_id': administrator['_id']})
             if not result.deleted_count:
                 return Response({'status_code': 404, 'status_text': 'Menu not found.'}, status=404)
+            menu_ids = [menu_id, str(menu_id)]
+            mirror_collection.update_many(
+                {'administrator_id': {'$in': administrator_ids(administrator['_id'])}, 'contents': {'$in': menu_ids}},
+                {'$pull': {'contents': {'$in': menu_ids}, 'disabled_contents': {'$in': menu_ids}},
+                 '$unset': {f'content_durations.{menu_id}': ''}, '$set': {'last_refresh_timestamp': time.time()}}
+            )
             return Response({'status_code': 200, 'status_text': 'Menu deleted.'})
 
         elif service == 'DeleteMenuTemplate':
@@ -1334,7 +1251,7 @@ class Administrator(APIView):
                             content_object_id = ObjectId(cid)
                         except Exception:
                             content_object_id = cid
-                        owned_content = content_collection.find_one({'_id': content_object_id, **owned_query})
+                        owned_content = find_playlist_content(content_object_id, owner_id, owned_only=True)
                         if not owned_content:
                             continue
                         new_assigned.append(content_object_id)
@@ -1603,6 +1520,11 @@ class Administrator(APIView):
                     if 'mirror_id' in c and c['mirror_id']:
                         c['mirror_id'] = str(c['mirror_id'])
                     MyContent_list.append(c)
+                menu_query = {'administrator_id': {'$in': administrator_ids(administrator_id)}}
+                for menu in menus_collection.find(menu_query, MENU_ARTWORK_FIELDS):
+                    entry = menu_as_content(menu)
+                    if entry:
+                        MyContent_list.append(serialize_doc(entry))
                 return Response({'status_text': 'ok', 'status_code': 200, 'data': MyContent_list})
             return Response({'status_text': 'ok', 'status_code': 200, 'data': []})
         
@@ -1664,7 +1586,7 @@ class Administrator(APIView):
                 disabled_set = {str(d) for d in mirror.get('disabled_contents', [])}
                 for cid in existing_contents:
                     try:
-                        content_doc = content_collection.find_one({"_id": ObjectId(cid)})
+                        content_doc = find_playlist_content(ObjectId(cid), mirror.get('administrator_id'))
                         if content_doc:
                             c = dict(content_doc)
                             if '_id' in c:
@@ -1991,7 +1913,7 @@ class Administrator(APIView):
                     if str(cid) in disabled_set:
                         continue
                     try:
-                        c_doc = content_collection.find_one({'_id': ObjectId(cid)})
+                        c_doc = find_playlist_content(ObjectId(cid), mirror.get('administrator_id'))
                         if c_doc:
                             c = dict(c_doc)
                             if '_id' in c: c['_id'] = str(c['_id'])
@@ -2308,7 +2230,7 @@ class Administrator(APIView):
                 if str(cid) in disabled_set:
                     continue
                 try:
-                    c_doc = content_collection.find_one({'_id': ObjectId(cid)})
+                    c_doc = find_playlist_content(ObjectId(cid), mirror.get('administrator_id'))
                     if c_doc:
                         c = dict(c_doc)
                         if '_id' in c: c['_id'] = str(c['_id'])
@@ -2526,7 +2448,7 @@ class Administrator(APIView):
                 item = None
                 if sync_cid:
                     try:
-                        item_doc = content_collection.find_one({'_id': ObjectId(str(sync_cid))})
+                        item_doc = find_playlist_content(ObjectId(str(sync_cid)), mirror.get('administrator_id'))
                         item = serialize_doc(dict(item_doc)) if item_doc else None
                     except Exception:
                         item = None
@@ -2680,7 +2602,7 @@ class Mirror(APIView):
                     if str(cid) in disabled_set:
                         continue
                     try:
-                        c_doc = content_collection.find_one({'_id': ObjectId(cid)})
+                        c_doc = find_playlist_content(ObjectId(cid), mirror.get('administrator_id'))
                         if c_doc:
                             c = dict(c_doc)
                             if '_id' in c:
@@ -2793,7 +2715,7 @@ class Mirror(APIView):
                 if str(cid) in disabled_set:
                     continue
                 try:
-                    c_doc = content_collection.find_one({'_id': ObjectId(cid)})
+                    c_doc = find_playlist_content(ObjectId(cid), mirror.get('administrator_id'))
                     if c_doc:
                         c = dict(c_doc)
                         if '_id' in c: c['_id'] = str(c['_id'])
