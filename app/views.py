@@ -122,6 +122,23 @@ def serialize_doc(obj):
     return obj
 
 
+def owned_screen(mirror_id, owner_id):
+    if not isinstance(mirror_id, str) or not mirror_id:
+        return None
+    ids = [mirror_id, ObjectId(mirror_id)] if ObjectId.is_valid(mirror_id) else [mirror_id]
+    return mirror_collection.find_one({'_id': {'$in': ids}, 'administrator_id': {'$in': administrator_ids(owner_id)}})
+
+
+def screen_library_contents(mirror, owner_id):
+    stored = mirror.get('library_contents') or []
+    scheduled = mirror.get('contents') or []
+    slot_contents = [cid for slot in mirror.get('timeslots') or [] if isinstance(slot, dict)
+                     for cid in (slot.get('contents') or [])]
+    refs = dict.fromkeys(str(cid) for cid in [*stored, *scheduled, *slot_contents])
+    return [serialize_doc(item) for cid in refs if ObjectId.is_valid(cid)
+            if (item := find_playlist_content(ObjectId(cid), owner_id, owned_only=True))]
+
+
 def format_mirror_doc(mirror_doc):
     """Normalize mirror database fields so UI and backend status are always synced."""
     if not mirror_doc:
@@ -907,6 +924,10 @@ class Administrator(APIView):
             raw_ext = str(request.data.get('file_extention', 'jpg')).lower().strip('.')
             mirror_id = request.data.get('mirror_id')
             duration = request.data.get('duration')
+            library_only = request.data.get('screen_library_only') is True
+            library_screen = owned_screen(mirror_id, administrator_id) if library_only else None
+            if library_only and not library_screen:
+                return Response({'status_text': 'Screen not found.', 'status_code': 404}, status=404)
             if not content or not content_title:
                 return Response({'status_text': 'content and content_title required', 'status_code': 400}, status=400)
 
@@ -936,7 +957,8 @@ class Administrator(APIView):
             safe_title = "".join(c for c in content_title if c.isalnum() or c in ('-', '_')).rstrip()
             if not safe_title:
                 safe_title = "content"
-            file_name = f"{safe_title}_{str(administrator_id)}.{file_extention}"
+            suffix = f"_{uuid.uuid4().hex}" if library_only else ''
+            file_name = f"{safe_title}_{administrator_id}{suffix}.{file_extention}"
             file_path = os.path.join('Contents', file_name)
             with open(file_path, 'wb') as file:
                 file.write(decoded_file_data)
@@ -993,7 +1015,7 @@ class Administrator(APIView):
 
             # Find mirror if mirror_id provided
             mirror = None
-            if mirror_id:
+            if mirror_id and not library_only:
                 try:
                     mirror = mirror_collection.find_one({'_id': ObjectId(mirror_id)})
                 except Exception:
@@ -1027,7 +1049,7 @@ class Administrator(APIView):
 
             new_content = {
                 "administrator_id": ObjectId(administrator_id),
-                "mirror_id": mirror['_id'] if mirror else (ObjectId(mirror_id) if mirror_id else None),
+                "mirror_id": mirror['_id'] if mirror else (ObjectId(mirror_id) if mirror_id and not library_only else None),
                 "content_title": content_title,
                 "content_description": content_description,
                 "content_url": content_url,
@@ -1037,6 +1059,13 @@ class Administrator(APIView):
             }
             res = content_collection.insert_one(new_content)
             new_content_id = res.inserted_id
+            if library_screen:
+                updated = mirror_collection.update_one(
+                    {'_id': library_screen['_id'], 'administrator_id': library_screen['administrator_id']},
+                    {'$addToSet': {'library_contents': str(new_content_id)}},
+                )
+                if not updated.matched_count:
+                    return Response({'status_text': 'The file was saved to the global library, but the screen is unavailable.', 'status_code': 404}, status=404)
 
             if mirror:
                 contents = list(mirror.get('contents', []))
@@ -1208,6 +1237,29 @@ class Administrator(APIView):
                 return Response({'status_text': 'Mirror added to site Successfully', 'status_code': 200})
             return Response({'status_text': 'Invalid key or site_id', 'status_code': 400}, status=400)
 
+        elif service == 'AddToScreenLibrary':
+            login_key = request.data.get('login_key')
+            administrator = get_administrator(login_key) if isinstance(login_key, str) else None
+            if not administrator:
+                return Response({'status_text': 'Please sign in.', 'status_code': 401}, status=401)
+            owner_id = administrator['_id']
+            screen = owned_screen(request.data.get('mirror_id'), owner_id)
+            if not screen:
+                return Response({'status_text': 'Screen not found.', 'status_code': 404}, status=404)
+            ids = request.data.get('content_ids')
+            if not isinstance(ids, list) or not ids or any(not isinstance(cid, str) or not ObjectId.is_valid(cid) for cid in ids):
+                return Response({'status_text': 'Select content from your library.', 'status_code': 400}, status=400)
+            ids = list(dict.fromkeys(str(ObjectId(cid)) for cid in ids))
+            if any(not find_playlist_content(ObjectId(cid), owner_id, owned_only=True) for cid in ids):
+                return Response({'status_text': 'One or more items are no longer available.', 'status_code': 404}, status=404)
+            result = mirror_collection.update_one(
+                {'_id': screen['_id'], 'administrator_id': screen['administrator_id']},
+                {'$addToSet': {'library_contents': {'$each': ids}}},
+            )
+            if not result.matched_count:
+                return Response({'status_text': 'Screen not found.', 'status_code': 404}, status=404)
+            return Response({'status_code': 200})
+
         elif service == 'AssignContentToMirror':
             login_key = request.data.get('login_key')
             mirror_id = request.data.get('mirror_id')
@@ -1341,7 +1393,7 @@ class Administrator(APIView):
                             'contents': updated_contents,
                             'timeslots': timeslots,
                             'last_refresh_timestamp': time.time()
-                        }}
+                        }, '$addToSet': {'library_contents': {'$each': [str(cid) for cid in new_assigned]}}}
                     )
                     try:
                         from app.conductor import get_or_create_conductor
@@ -1359,22 +1411,24 @@ class Administrator(APIView):
             timeslot_id = request.data.get('timeslot_id') # optional: if provided, remove from this timeslot only
             administrator = get_administrator(login_key)
             if administrator and mirror_id and content_id:
-                mirror = None
-                try:
-                    mirror = mirror_collection.find_one({'_id': ObjectId(mirror_id)})
-                except Exception:
-                    mirror = mirror_collection.find_one({'_id': mirror_id})
-                
+                mirror = owned_screen(mirror_id, administrator['_id'])
+
                 if mirror:
                     timeslots = mirror.get('timeslots', [])
+                    scheduled_ids = {str(cid) for cid in mirror.get('contents', [])}
+                    scheduled_ids.update(str(cid) for slot in timeslots for cid in slot.get('contents', []))
+                    keep_in_library = {'$addToSet': {'library_contents': str(content_id)}} if str(content_id) in scheduled_ids else {}
                     if timeslot_id and timeslots:
                         # Remove only from this timeslot
                         for slot in timeslots:
                             if str(slot.get('id')) == str(timeslot_id):
                                 slot['contents'] = [str(c) for c in slot.get('contents', []) if str(c) != str(content_id)]
+                        updates = {'timeslots': timeslots, 'last_refresh_timestamp': time.time()}
+                        if not any(str(content_id) == str(cid) for slot in timeslots for cid in slot.get('contents', [])):
+                            updates['contents'] = [cid for cid in mirror.get('contents', []) if str(cid) != str(content_id)]
                         mirror_collection.update_one(
                             {'_id': mirror['_id']},
-                            {'$set': {'timeslots': timeslots, 'last_refresh_timestamp': time.time()}}
+                            {'$set': updates, **keep_in_library}
                         )
                         return Response({'status_text': 'Content removed from timeslot successfully', 'status_code': 200, 'timeslots': timeslots})
 
@@ -1405,7 +1459,7 @@ class Administrator(APIView):
                             'content_durations': content_durations,
                             'timeslots': timeslots,
                             'last_refresh_timestamp': time.time()
-                        }}
+                        }, **keep_in_library}
                     )
 
                     # Broadcast reload event to active viewers and Virtual Screen
@@ -1507,7 +1561,7 @@ class Administrator(APIView):
                 administrator_id = administrator.get('_id')
                 MyContents = content_collection.find({
                     'administrator_id': {'$in': [administrator_id, str(administrator_id), ObjectId(administrator_id)]}
-                })
+                }).sort('_id', -1)
                 MyContent_list = []
                 for content in MyContents:
                     c = dict(content)
@@ -1526,17 +1580,17 @@ class Administrator(APIView):
                     if entry:
                         MyContent_list.append(serialize_doc(entry))
                 return Response({'status_text': 'ok', 'status_code': 200, 'data': MyContent_list})
-            return Response({'status_text': 'ok', 'status_code': 200, 'data': []})
+            return Response({'status_text': 'Please sign in.', 'status_code': 401}, status=401)
         
         elif service == 'GetContentsForThisMirror':
             login_key = request.data.get('login_key')
             mirror_id = request.data.get('mirror_id')
-            mirror = None
-            if mirror_id:
-                try:
-                    mirror = mirror_collection.find_one({'_id': ObjectId(mirror_id)})
-                except Exception:
-                    mirror = mirror_collection.find_one({'_id': mirror_id})
+            administrator = get_administrator(login_key) if isinstance(login_key, str) else None
+            if not administrator:
+                return Response({'status_text': 'Please sign in.', 'status_code': 401}, status=401)
+            mirror = owned_screen(mirror_id, administrator['_id'])
+            if not mirror:
+                return Response({'status_text': 'Screen not found.', 'status_code': 404}, status=404)
             contents = []
             photo_duration = 5
             mirror_width = 1920
@@ -1610,6 +1664,7 @@ class Administrator(APIView):
                 'timezone': mirror_timezone,
                 'timeslots': timeslots,
                 'transitions': transitions,
+                'screen_library': screen_library_contents(mirror, administrator['_id']),
                 'data': contents
             })
 
