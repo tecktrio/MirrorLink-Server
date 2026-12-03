@@ -25,6 +25,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
 from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_as_content
+from .screen_pairing import claim_pairing, pairing_status, start_pairing
 from .qr_folders import PRIVATE_SERVICES, manage_folders, public_folder
 from .billing import PLAN, administrator_ids, count_administrator_mirrors, count_administrator_sites, get_user_plan_limits, get_user_plan
 from s3_config import upload_file_to_s3, delete_file_from_s3
@@ -120,6 +121,15 @@ def serialize_doc(obj):
     if isinstance(obj, (list, tuple, set)):
         return [serialize_doc(v) for v in obj]
     return obj
+
+
+DEMO_MIRROR_ID = "demo_screen_mock_id"
+
+
+def display_screen(mirror_id):
+    if not isinstance(mirror_id, str) or not ObjectId.is_valid(mirror_id):
+        return None
+    return mirror_collection.find_one({'_id': {'$in': [ObjectId(mirror_id), mirror_id]}})
 
 
 def owned_screen(mirror_id, owner_id):
@@ -2077,6 +2087,32 @@ class Administrator(APIView):
             )
             return Response({'status_code': 200, 'status_text': 'Site updated successfully'})
                 
+        elif service in ('RenameMirror', 'PairMirror'):
+            login_key = request.data.get('login_key')
+            administrator = get_administrator(login_key) if isinstance(login_key, str) else None
+            if not administrator:
+                return Response({'status_text': 'Sign in to manage this screen.'}, status=401)
+
+            mirror_id = request.data.get('mirror_id')
+            mirror = owned_screen(mirror_id, administrator['_id']) if ObjectId.is_valid(mirror_id) else None
+            if not mirror:
+                return Response({'status_text': 'Screen not found.'}, status=404)
+
+            if service == 'PairMirror':
+                return claim_pairing(request.data.get('code'), mirror['_id'])
+
+            name = request.data.get('mirror_name')
+            if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+                return Response({'status_text': 'Enter a screen name between 1 and 120 characters.'}, status=400)
+            name = name.strip()
+            result = mirror_collection.update_one(
+                {'_id': mirror['_id'], 'administrator_id': mirror['administrator_id']},
+                {'$set': {'mirror_name': name}},
+            )
+            if not result.matched_count:
+                return Response({'status_text': 'Screen not found.'}, status=404)
+            return Response({'mirror_id': str(mirror['_id']), 'mirror_name': name})
+
         elif service == 'AddMirror':
             login_key = request.data.get('login_key')
             administrator = get_administrator(login_key)
@@ -2087,19 +2123,10 @@ class Administrator(APIView):
             limits = get_user_plan_limits(administrator)
             if count_administrator_mirrors(administrator_id) >= limits['max_mirrors']:
                 return Response({'status_code': 400, 'status_text': f"This plan allows up to {limits['max_mirrors']} mirror{'s' if limits['max_mirrors'] > 1 else ''}."}, status=400)
-            mirror_name = request.data.get('mirror_name', '').strip()
-            if not mirror_name:
-                return Response({'status_code': 400, 'status_text': 'Mirror Name is required.'}, status=400)
-
-            # Mirror names must be unique across the system for direct streaming
-            existing_mirror = mirror_collection.find_one({
-                'mirror_name': {'$regex': f'^{re.escape(mirror_name)}$', '$options': 'i'}
-            })
-            if existing_mirror:
-                return Response({
-                    'status_code': 400,
-                    'status_text': f'A mirror with the name "{mirror_name}" already exists. Mirror names must be unique for streaming.'
-                }, status=400)
+            mirror_name = request.data.get('mirror_name')
+            if not isinstance(mirror_name, str) or not mirror_name.strip() or len(mirror_name.strip()) > 120:
+                return Response({'status_code': 400, 'status_text': 'Enter a screen name between 1 and 120 characters.'}, status=400)
+            mirror_name = mirror_name.strip()
 
             mirror_description = request.data.get('mirror_description', '').strip()
             mirror_height = request.data.get('height', '1080')
@@ -2129,8 +2156,6 @@ class Administrator(APIView):
             res = mirror_collection.insert_one({
                 "mirror_name": mirror_name,
                 "mirror_description": mirror_description,
-                "username": mirror_name,
-                "password": "",
                 "administrator_id": ObjectId(administrator_id),
                 "mirror_height": mirror_height,
                 "mirror_width": mirror_width,
@@ -2541,41 +2566,15 @@ class Mirror(APIView):
         else:
             return Response({'status_code': 400, 'status_text': 'Required service'}, status=400)
 
+        if service == 'StartPairing':
+            return start_pairing(request.data)
+        if service == 'PairingStatus':
+            return pairing_status(request.data)
+
         if service == 'login':
-            mirror_name = request.data.get('mirror_name')
             mirror_id = request.data.get('mirror_id')
-            username = request.data.get('username')
-            password = request.data.get('password')
-            mirror = None
-
-            if mirror_name:
-                import re
-                clean_name = str(mirror_name).strip()
-                mirror = mirror_collection.find_one({'mirror_name': clean_name})
-                if not mirror:
-                    mirror = mirror_collection.find_one({'mirror_name': {'$regex': f'^{re.escape(clean_name)}$', '$options': 'i'}})
-
-            if not mirror and mirror_id:
-                try:
-                    mirror = mirror_collection.find_one({'_id': ObjectId(mirror_id)})
-                except Exception:
-                    mirror = mirror_collection.find_one({'_id': mirror_id})
-
-            if not mirror and username and password:
-                mirror = mirror_collection.find_one({"username": username, "password": password})
-
-            if not mirror and username:
-                clean_u = str(username).strip()
-                mirror = mirror_collection.find_one({'mirror_name': clean_u})
-                if not mirror:
-                    mirror = mirror_collection.find_one({'username': clean_u})
-
-            # Built-in public demo mirror for test displays (no sign-in required)
-            is_demo_request = bool(
-                (mirror_name and str(mirror_name).strip().lower() in ('demo', 'demoscreen', 'demo-mirror', 'demo_mirror')) or
-                (username and str(username).strip().lower() in ('demo', 'demoscreen', 'demo-mirror', 'demo_mirror'))
-            )
-            if not mirror and is_demo_request:
+            mirror = display_screen(mirror_id)
+            if mirror_id == DEMO_MIRROR_ID:
                 return Response({
                     'status_text': 'ok',
                     'status_code': 200,
@@ -2683,7 +2682,7 @@ class Mirror(APIView):
                     'playback_state': mirror.get('playback_state', 'playing'),
                     'data': content_list
                 })
-            return Response({'status_text': 'Mirror display not found. Check the mirror name.', 'status_code': 404}, status=404)
+            return Response({'status_text': 'Screen not found.', 'status_code': 404}, status=404)
             
         elif service == 'register':
             required_data = ['username', 'password', 'site_name', 'administrator_username', 'mirror_name']
@@ -2726,35 +2725,9 @@ class Mirror(APIView):
             return Response({'status_text': 'UnAuthorised', 'status_code': 401}, status=401)
 
         elif service in ['CheckMirrorUpdate', 'GetMirrorUpdate', 'GetMirrorContents', 'login', 'ConnectMirror', 'StreamMirror']:
-            mirror_name = request.data.get('mirror_name')
-            username = request.data.get('username')
-            password = request.data.get('password')
-            mirror_id = request.data.get('mirror_id')
-            mirror = None
-            if mirror_name:
-                import re
-                clean_name = str(mirror_name).strip()
-                mirror = mirror_collection.find_one({'mirror_name': clean_name})
-                if not mirror:
-                    mirror = mirror_collection.find_one({'mirror_name': {'$regex': f'^{re.escape(clean_name)}$', '$options': 'i'}})
-            if not mirror and mirror_id:
-                try:
-                    mirror = mirror_collection.find_one({'_id': ObjectId(mirror_id)})
-                except Exception:
-                    mirror = mirror_collection.find_one({'_id': mirror_id})
-            if not mirror and username:
-                clean_u = str(username).strip()
-                mirror = mirror_collection.find_one({'mirror_name': clean_u})
-                if not mirror:
-                    mirror = mirror_collection.find_one({'username': clean_u})
-            if not mirror and username and password:
-                mirror = mirror_collection.find_one({'username': username, 'password': password})
-            if not mirror and (username or password):
-                client_key = (username or '') + (password or '')
-                mirror = mirror_collection.find_one({'mirror_login_return_key': client_key})
-            
+            mirror = display_screen(request.data.get('mirror_id'))
             if not mirror:
-                return Response({'status_text': 'Mirror not found. Check mirror name.', 'status_code': 404}, status=404)
+                return Response({'status_text': 'Screen not found.', 'status_code': 404}, status=404)
 
             owner = get_owner_by_admin_id(mirror.get('administrator_id'))
             if mirror.get('is_active') is False or str(mirror.get('status', '')).lower() in ('inactive', 'disabled'):
@@ -2828,35 +2801,9 @@ class Mirror(APIView):
                 return Response({'status_text': f'Invalid video duration report: {exc}', 'status_code': 400}, status=400)
 
         elif service in ['UpdateActiveSlide', 'ReportActiveSlide', 'SlideChanged']:
-            mirror_name = request.data.get('mirror_name')
-            mirror_id = request.data.get('mirror_id')
-            username = request.data.get('username')
-            password = request.data.get('password')
+            mirror = display_screen(request.data.get('mirror_id'))
             content_id = request.data.get('content_id')
             index = request.data.get('index', 0)
-
-            mirror = None
-            if mirror_name:
-                import re
-                clean_name = str(mirror_name).strip()
-                mirror = mirror_collection.find_one({'mirror_name': clean_name})
-                if not mirror:
-                    mirror = mirror_collection.find_one({'mirror_name': {'$regex': f'^{re.escape(clean_name)}$', '$options': 'i'}})
-            if not mirror and mirror_id:
-                try:
-                    mirror = mirror_collection.find_one({'_id': ObjectId(mirror_id)})
-                except Exception:
-                    mirror = mirror_collection.find_one({'_id': mirror_id})
-            if not mirror and username:
-                clean_u = str(username).strip()
-                mirror = mirror_collection.find_one({'mirror_name': clean_u})
-                if not mirror:
-                    mirror = mirror_collection.find_one({'username': clean_u})
-            if not mirror and username and password:
-                mirror = mirror_collection.find_one({'username': username, 'password': password})
-            if not mirror and (username or password):
-                client_key = (username or '') + (password or '')
-                mirror = mirror_collection.find_one({'mirror_login_return_key': client_key})
 
             if not mirror:
                 return Response({'status_text': 'Mirror not found', 'status_code': 404}, status=404)
@@ -2940,35 +2887,9 @@ class MirrorStreamView(View):
         from app.conductor import get_or_create_conductor
         import queue
 
-        mirror_name = request.GET.get('mirror_name')
         mirror_id = request.GET.get('mirror_id')
-        username = request.GET.get('username')
-
-        mirror = None
-        if mirror_name:
-            import re
-            clean_name = str(mirror_name).strip()
-            mirror = mirror_collection.find_one({'mirror_name': clean_name})
-            if not mirror:
-                mirror = mirror_collection.find_one({'mirror_name': {'$regex': f'^{re.escape(clean_name)}$', '$options': 'i'}})
-
-        if not mirror and mirror_id:
-            try:
-                mirror = mirror_collection.find_one({'_id': ObjectId(mirror_id)})
-            except Exception:
-                mirror = mirror_collection.find_one({'_id': mirror_id})
-
-        if not mirror and username:
-            clean_u = str(username).strip()
-            mirror = mirror_collection.find_one({'mirror_name': clean_u})
-            if not mirror:
-                mirror = mirror_collection.find_one({'username': clean_u})
-
-        is_demo_request = bool(
-            (mirror_name and str(mirror_name).strip().lower() in ('demo', 'demoscreen', 'demo-mirror', 'demo_mirror')) or
-            (username and str(username).strip().lower() in ('demo', 'demoscreen', 'demo-mirror', 'demo_mirror'))
-        )
-        if not mirror and is_demo_request:
+        mirror = display_screen(mirror_id)
+        if mirror_id == DEMO_MIRROR_ID:
             async def demo_event_stream():
                 demo_slides = [
                     {'index': 0, 'content_url': 'https://screenpilot.bigburry.com/testvid1.mp4', 'content_title': 'Content 1', 'duration': 3, 'format': 'mp4'},
