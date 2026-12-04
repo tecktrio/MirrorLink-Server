@@ -24,6 +24,7 @@ from django.contrib.auth.hashers import make_password, check_password
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
+from .live_hls import playback_status
 from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_as_content
 from .screen_pairing import claim_pairing, pairing_status, start_pairing
 from .qr_folders import PRIVATE_SERVICES, manage_folders, public_folder
@@ -967,7 +968,7 @@ class Administrator(APIView):
             safe_title = "".join(c for c in content_title if c.isalnum() or c in ('-', '_')).rstrip()
             if not safe_title:
                 safe_title = "content"
-            suffix = f"_{uuid.uuid4().hex}" if library_only else ''
+            suffix = f"_{uuid.uuid4().hex}"
             file_name = f"{safe_title}_{administrator_id}{suffix}.{file_extention}"
             file_path = os.path.join('Contents', file_name)
             with open(file_path, 'wb') as file:
@@ -1529,8 +1530,24 @@ class Administrator(APIView):
                             new_order.append(cid)
                             seen.add(str(cid))
                     
-                    mirror_collection.update_one({'_id': mirror.get('_id')}, {'$set': {'contents': new_order}})
-                    return Response({'status_text': 'Playlist order updated successfully', 'status_code': 200})
+                    updates = {'contents': new_order}
+                    timeslots = mirror.get('timeslots')
+                    if isinstance(timeslots, list):
+                        default_slot = next(
+                            (slot for slot in timeslots if isinstance(slot, dict)
+                             and (slot.get('is_default') or slot.get('id') == 'default')),
+                            None,
+                        )
+                        if default_slot is not None:
+                            default_ids = {str(cid) for cid in default_slot.get('contents', [])}
+                            default_slot['contents'] = [str(cid) for cid in new_order if str(cid) in default_ids]
+                            updates['timeslots'] = timeslots
+                    mirror_collection.update_one({'_id': mirror['_id']}, {'$set': updates})
+                    return Response(serialize_doc({
+                        'status_text': 'Playlist order updated successfully',
+                        'status_code': 200,
+                        'timeslots': timeslots,
+                    }))
                 return Response({'status_text': 'Mirror not found', 'status_code': 404}, status=404)
             return Response({'status_text': 'Invalid key or mirror_id', 'status_code': 400}, status=400)
         
@@ -1653,18 +1670,12 @@ class Administrator(APIView):
                         content_doc = find_playlist_content(ObjectId(cid), mirror.get('administrator_id'))
                         if content_doc:
                             c = dict(content_doc)
-                            if '_id' in c:
-                                c['_id'] = str(c['_id'])
-                            if 'administrator_id' in c:
-                                c['administrator_id'] = str(c['administrator_id'])
-                            if 'mirror_id' in c and c['mirror_id']:
-                                c['mirror_id'] = str(c['mirror_id'])
                             c['is_active'] = str(cid) not in disabled_set
                             c['duration'] = int(content_durations.get(str(cid), photo_duration))
                             contents.append(c)
                     except Exception:
                         pass
-            return Response({
+            return Response(serialize_doc({
                 'status_text': 'ok',
                 'status_code': 200,
                 'photo_duration': photo_duration,
@@ -1676,7 +1687,7 @@ class Administrator(APIView):
                 'transitions': transitions,
                 'screen_library': screen_library_contents(mirror, administrator['_id']),
                 'data': contents
-            })
+            }))
 
         elif service == 'SaveTimeslot':
             login_key = request.data.get('login_key')
@@ -1898,7 +1909,10 @@ class Administrator(APIView):
             
             if content_id and duration is not None:
                 try:
-                    update_fields[f'content_durations.{str(content_id)}'] = max(1, int(duration))
+                    clip_duration = max(1, int(duration))
+                    update_fields[f'content_durations.{str(content_id)}'] = clip_duration
+                    if owned_screen(mirror_id, administrator['_id']):
+                        update_fields[f'hls_video_trims.{str(content_id)}'] = clip_duration
                 except Exception:
                     pass
 
@@ -2460,6 +2474,7 @@ class Administrator(APIView):
                     'slide_start_timestamp': mirror.get('slide_start_timestamp', 0),
                     'photo_duration': mirror.get('photo_duration', 5),
                     'is_online': is_online,
+                    'stream': playback_status(mirror),
                     'server_time': current_time
                 }
             }, status=200)
@@ -2488,6 +2503,13 @@ class Administrator(APIView):
                 {'_id': mirror.get('_id')},
                 {'$set': {'sync_timestamp': current_time, 'active_content_index': sync_index, 'active_content_id': sync_cid, 'last_active_timestamp': current_time}}
             )
+
+            if sync_cid:
+                administrator = get_administrator(request.data.get('login_key'))
+                if administrator and owned_screen(mirror_id, administrator['_id']):
+                    mirror_collection.update_one({'_id': mirror['_id']}, {'$set': {
+                        'live_hls_seek': {'content_id': str(sync_cid), 'timestamp': current_time}
+                    }})
 
             site_id = mirror.get('site_id')
             if site_id:
@@ -2570,6 +2592,19 @@ class Mirror(APIView):
             return start_pairing(request.data)
         if service == 'PairingStatus':
             return pairing_status(request.data)
+
+        if service == 'GetLiveStream':
+            mirror = display_screen(request.data.get('mirror_id'))
+            if not mirror:
+                return Response({'status_text': 'Screen not found'}, status=404)
+            if mirror.get('is_active') is False or str(mirror.get('status', '')).lower() in ('inactive', 'disabled'):
+                return Response({'status_text': 'Screen is inactive'}, status=423)
+            if not plan_is_active(get_owner_by_admin_id(mirror.get('administrator_id'))):
+                return Response({'status_text': 'Subscription required'}, status=402)
+            return Response({
+                'stream': playback_status(mirror, include_url=True),
+                'playback_state': mirror.get('playback_state', 'playing'),
+            }, headers={'Cache-Control': 'no-store'})
 
         if service == 'login':
             mirror_id = request.data.get('mirror_id')
@@ -2680,6 +2715,7 @@ class Mirror(APIView):
                     'active_content_index': mirror.get('active_content_index', 0),
                     'sync_timestamp': mirror.get('last_sync_timestamp', 0),
                     'playback_state': mirror.get('playback_state', 'playing'),
+                    'stream': playback_status(mirror, include_url=True),
                     'data': content_list
                 })
             return Response({'status_text': 'Screen not found.', 'status_code': 404}, status=404)
