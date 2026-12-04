@@ -25,6 +25,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
 from .live_hls import playback_status, screen_update_status, timeline_snapshot
+from .media_library import register_media
+from .media_uploads import SERVICES as MEDIA_UPLOAD_SERVICES, media_upload
 from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_as_content
 from .screen_pairing import claim_pairing, pairing_status, start_pairing
 from .qr_folders import PRIVATE_SERVICES, manage_folders, public_folder
@@ -559,6 +561,13 @@ class Administrator(APIView):
         else:
             return Response({'status_code': 400, 'status_text': 'Required service'}, status=400)
 
+        if service in MEDIA_UPLOAD_SERVICES:
+            login_key = request.data.get('login_key')
+            administrator = get_administrator(login_key) if isinstance(login_key, str) else None
+            if not administrator:
+                return Response({'status_text': 'Please sign in.'}, status=401)
+            return media_upload(service, request.data, administrator)
+
         if service in PRIVATE_SERVICES:
             login_key = request.data.get('login_key')
             administrator = get_administrator(login_key) if isinstance(login_key, str) else None
@@ -1058,25 +1067,13 @@ class Administrator(APIView):
                 if len(mirror.get('contents', [])) >= limits['contents_per_mirror']:
                     return Response({'status_code': 400, 'status_text': f"Your current plan allows up to {limits['contents_per_mirror']} contents per mirror. Please upgrade to Business for unlimited content."}, status=400)
 
-            new_content = {
-                "administrator_id": ObjectId(administrator_id),
-                "mirror_id": mirror['_id'] if mirror else (ObjectId(mirror_id) if mirror_id and not library_only else None),
-                "content_title": content_title,
-                "content_description": content_description,
-                "content_url": content_url,
-                "content_format": "mp4" if (is_video and file_extention not in ['webm', 'mov']) else file_extention,
-                "is_active": True,
-                "order": len(mirror.get('contents', [])) + 1 if mirror else 1
-            }
-            res = content_collection.insert_one(new_content)
-            new_content_id = res.inserted_id
-            if library_screen:
-                updated = mirror_collection.update_one(
-                    {'_id': library_screen['_id'], 'administrator_id': library_screen['administrator_id']},
-                    {'$addToSet': {'library_contents': str(new_content_id)}},
-                )
-                if not updated.matched_count:
-                    return Response({'status_text': 'The file was saved to the global library, but the screen is unavailable.', 'status_code': 404}, status=404)
+            new_content_id = ObjectId()
+            if not register_media(
+                content_id=new_content_id, owner_id=administrator_id, title=content_title,
+                description=content_description, url=content_url, extension=file_extention,
+                is_video=is_video, mirror=mirror, library_screen=library_screen,
+            ):
+                return Response({'status_text': 'The file was saved to the global library, but the screen is unavailable.', 'status_code': 404}, status=404)
 
             if mirror:
                 contents = list(mirror.get('contents', []))

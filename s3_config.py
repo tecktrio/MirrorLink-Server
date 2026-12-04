@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 import mimetypes
 import urllib.parse
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 # Load environment variables from .env file
@@ -28,7 +29,8 @@ def get_s3_client():
                 's3',
                 aws_access_key_id=AWS_ACCESS_KEY_ID,
                 aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
-                region_name=AWS_S3_REGION_NAME
+                region_name=AWS_S3_REGION_NAME,
+                config=Config(signature_version="s3v4"),
             )
             return _s3_client
         except Exception as e:
@@ -38,6 +40,11 @@ def get_s3_client():
 
 def is_s3_configured():
     return bool(AWS_STORAGE_BUCKET_NAME and AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)
+
+def object_url(key):
+    domain = AWS_S3_CUSTOM_DOMAIN or f"{AWS_STORAGE_BUCKET_NAME}.s3.{AWS_S3_REGION_NAME}.amazonaws.com"
+    return f"https://{domain}/{urllib.parse.quote(key)}"
+
 
 def upload_file_to_s3(file_path, object_name=None, content_type=None):
     """
@@ -68,10 +75,7 @@ def upload_file_to_s3(file_path, object_name=None, content_type=None):
         print(f"[AWS S3] Uploading {file_path} to s3://{AWS_STORAGE_BUCKET_NAME}/{object_name}...")
         client.upload_file(file_path, AWS_STORAGE_BUCKET_NAME, object_name, ExtraArgs=extra_args)
 
-        if AWS_S3_CUSTOM_DOMAIN:
-            url = f"https://{AWS_S3_CUSTOM_DOMAIN}/{object_name}"
-        else:
-            url = f"https://{AWS_STORAGE_BUCKET_NAME}.s3.{AWS_S3_REGION_NAME}.amazonaws.com/{object_name}"
+        url = object_url(object_name)
 
         print(f"[AWS S3] Upload complete: {url}")
         return url

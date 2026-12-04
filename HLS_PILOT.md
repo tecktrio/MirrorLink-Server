@@ -13,3 +13,11 @@ Timeline changes are drafts until **Update Screen** is clicked. The worker prepa
 5. Verify live playback, an update to a timeline, pause and resume, a schedule boundary, and reconnect on the oldest TVs you support. If you must roll the release back, restore the prior API, web app, and viewer versions together.
 
 The worker stores reusable media in `hls/assets/` and a manifest in `hls/channels/<screen-id>/<generation>.m3u8`. A lifecycle rule can expire abandoned channel objects after a day. Keep prepared assets and their cache indexes outside that rule.
+
+## Resumable media uploads
+
+The media upload page sends original files up to 5,000 MiB directly to S3 in 16 MiB parts. Django authenticates each control request, signs the individual parts, and creates the library record once S3 has assembled the object. Nginx and Django handle only the small control requests for this flow. **Update Screen** still prepares HLS after publication is requested.
+
+Deploy the updated backend and web app together and restart the API service. Serve the web app over HTTPS so the browser can compute upload checksums. In the S3 bucket CORS configuration, allow `PUT` and the `x-amz-checksum-sha256` header from the web app origin while retaining the existing playback rules. The configured AWS principal needs multipart create, upload, list, complete, and abort access to `contents/` as well as access to inspect completed objects. An S3 lifecycle rule can abort abandoned multipart uploads after the desired resume window.
+
+After a page refresh, resume in the same browser by selecting the original file and using the same title, description, and screen. The browser uses the existing session and sends only the parts S3 hasn't already stored.
