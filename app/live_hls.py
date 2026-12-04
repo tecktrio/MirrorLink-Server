@@ -69,6 +69,7 @@ def screen_update_status(mirror):
         'completed': job.get('completed', 0),
         'total': job.get('total'),
         'skipped': job.get('skipped', 0),
+        'skippedItems': job.get('skipped_items', []),
         'reused': job.get('reused', 0),
         'converted': job.get('converted', 0),
         'delivery': delivery,

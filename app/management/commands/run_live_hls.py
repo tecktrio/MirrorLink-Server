@@ -148,6 +148,19 @@ def current_playlist(conductor, timeline):
     return tuple(items[str(cid)] for cid in conductor.get_active_content_ids(timeline) if str(cid) in items)
 
 
+def missing_item_details(timeline, missing):
+    slots = [slot for slot in timeline['timeslots'] if isinstance(slot, dict)]
+    if not any(slot.get('is_default') or slot.get('id') == 'default' for slot in slots):
+        slots.append({'name': 'Default Timeslot', 'contents': timeline['contents']})
+    names_by_id = {content_id: [] for content_id in missing}
+    for slot in slots:
+        name = slot.get('name') or slot.get('id') or 'Unnamed timeslot'
+        for content_id in dict.fromkeys(map(str, slot.get('contents') or [])):
+            if content_id in names_by_id:
+                names_by_id[content_id].append(name)
+    return [{'id': content_id, 'timeslots': names} for content_id, names in names_by_id.items()]
+
+
 class Channel:
     def __init__(self, mirror_id, client, pool, publish_pool):
         self.mirror_id = mirror_id
@@ -198,6 +211,7 @@ class Channel:
             {**job_filter, 'hls_publish.state': {'$in': ['queued', 'preparing']}},
             {'$set': {'hls_publish.state': 'preparing', 'hls_publish.attempt': attempt,
                       'hls_publish.completed': 0, 'hls_publish.total': None, 'hls_publish.skipped': 0,
+                      'hls_publish.skipped_items': [],
                       'hls_publish.reused': 0, 'hls_publish.converted': 0}},
         )
         if not claimed.matched_count:
@@ -207,8 +221,10 @@ class Channel:
         failed_id = None
         try:
             media, missing = scheduled_inputs(self.conductor, timeline)
+            skipped_items = missing_item_details(timeline, missing)
             mirror_collection.update_one(progress_filter, {'$set': {
                 'hls_publish.total': len(media), 'hls_publish.skipped': len(missing),
+                'hls_publish.skipped_items': skipped_items,
             }})
             if missing:
                 logger.warning('Screen %s has unavailable schedule references: %s', self.mirror_id, ', '.join(missing))
@@ -248,7 +264,7 @@ class Channel:
             previous_active = current_playlist(self.conductor, previous.get('hls_timeline'))
             updated_job = {
                 'id': job['id'], 'state': 'ready', 'completed': len(media),
-                'total': len(media), 'skipped': len(missing), 'reused': reused,
+                'total': len(media), 'skipped': len(missing), 'skipped_items': skipped_items, 'reused': reused,
                 'converted': converted, 'active_count': len(active),
                 'changes_active_playlist': active != previous_active,
             }
