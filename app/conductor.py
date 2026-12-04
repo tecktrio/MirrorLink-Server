@@ -188,21 +188,21 @@ class MirrorConductor:
         target_content_ids = self.get_active_content_ids(mirror) if content_ids is None else content_ids
         content_list = []
         for cid in target_content_ids:
-            if str(cid) in disabled_set:
+            if str(cid) in disabled_set or not ObjectId.is_valid(cid):
                 continue
-            try:
-                c_doc = find_playlist_content(ObjectId(cid), mirror.get('administrator_id'))
-                if c_doc:
-                    c = dict(c_doc)
-                    for k, v in list(c.items()):
-                        if isinstance(v, ObjectId):
-                            c[k] = str(v)
-                        elif hasattr(v, 'isoformat'):
-                            c[k] = v.isoformat()
+            c_doc = find_playlist_content(ObjectId(cid), mirror.get('administrator_id'))
+            if c_doc:
+                c = dict(c_doc)
+                for k, v in list(c.items()):
+                    if isinstance(v, ObjectId):
+                        c[k] = str(v)
+                    elif hasattr(v, 'isoformat'):
+                        c[k] = v.isoformat()
+                try:
                     c['duration'] = int(content_durations.get(str(cid), photo_duration))
-                    content_list.append(c)
-            except Exception:
-                pass
+                except (TypeError, ValueError):
+                    c['duration'] = int(photo_duration or 5)
+                content_list.append(c)
         return content_list
 
 # Conductor registry

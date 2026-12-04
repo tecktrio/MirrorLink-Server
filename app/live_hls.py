@@ -49,6 +49,7 @@ def screen_update_status(mirror):
         'state': job.get('state', 'idle'),
         'completed': job.get('completed', 0),
         'total': job.get('total'),
+        'skipped': job.get('skipped', 0),
         'error': job.get('error'),
         'currentItemId': job.get('current_item_id'),
         'failedItemId': job.get('failed_item_id'),

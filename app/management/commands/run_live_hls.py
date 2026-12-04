@@ -125,7 +125,7 @@ def playlist_inputs(conductor, mirror, content_ids=None):
     return tuple(items)
 
 
-def scheduled_inputs(conductor, timeline, strict=True):
+def scheduled_inputs(conductor, timeline):
     slots = [slot for slot in timeline['timeslots'] if isinstance(slot, dict)]
     has_default = any(slot.get('is_default') or slot.get('id') == 'default' for slot in slots)
     content_ids = [] if has_default else list(timeline['contents'])
@@ -134,9 +134,8 @@ def scheduled_inputs(conductor, timeline, strict=True):
     disabled = {str(value) for value in timeline['disabled_contents']}
     ordered = list(dict.fromkeys(str(value) for value in content_ids if str(value) not in disabled))
     media = playlist_inputs(conductor, timeline, ordered)
-    if strict and len(media) != len(ordered):
-        raise ValueError('A scheduled item no longer exists or could not be loaded.')
-    return media
+    resolved = {entry[0] for entry in media}
+    return media, [content_id for content_id in ordered if content_id not in resolved]
 
 
 def current_playlist(conductor, timeline):
@@ -189,7 +188,7 @@ class Channel:
         claimed = mirror_collection.update_one(
             {**job_filter, 'hls_publish.state': {'$in': ['queued', 'preparing']}},
             {'$set': {'hls_publish.state': 'preparing', 'hls_publish.attempt': attempt,
-                      'hls_publish.completed': 0, 'hls_publish.total': None}},
+                      'hls_publish.completed': 0, 'hls_publish.total': None, 'hls_publish.skipped': 0}},
         )
         if not claimed.matched_count:
             return
@@ -197,8 +196,20 @@ class Channel:
         timeline = job['timeline']
         failed_id = None
         try:
-            media = scheduled_inputs(self.conductor, timeline)
-            mirror_collection.update_one(progress_filter, {'$set': {'hls_publish.total': len(media)}})
+            media, missing = scheduled_inputs(self.conductor, timeline)
+            mirror_collection.update_one(progress_filter, {'$set': {
+                'hls_publish.total': len(media), 'hls_publish.skipped': len(missing),
+            }})
+            if missing:
+                logger.warning('Screen %s has unavailable schedule references: %s', self.mirror_id, ', '.join(missing))
+                available_ids = {entry[0] for entry in media}
+                active_ids = {str(value) for value in self.conductor.get_active_content_ids(timeline)}
+                if not media or (active_ids.intersection(missing) and not active_ids.intersection(available_ids)):
+                    mirror_collection.update_one(progress_filter, {'$set': {
+                        'hls_publish.state': 'error',
+                        'hls_publish.error': 'The schedule has no available media to publish. Replace the missing items and retry.',
+                    }})
+                    return
             for index, (content_id, url, is_video, duration) in enumerate(media, 1):
                 failed_id = content_id
                 progress = mirror_collection.update_one(
@@ -212,7 +223,10 @@ class Channel:
                 )
                 if not progress.matched_count:
                     return
-            updated_job = {'id': job['id'], 'state': 'ready', 'completed': len(media), 'total': len(media)}
+            updated_job = {
+                'id': job['id'], 'state': 'ready', 'completed': len(media),
+                'total': len(media), 'skipped': len(missing),
+            }
             mirror_collection.update_one(progress_filter, {'$set': {
                 'hls_timeline': {**timeline, 'media': media},
                 'hls_publish': updated_job,
@@ -239,7 +253,8 @@ class Channel:
         if not self.bootstrapped and timeline is None and (mirror.get('live_hls') or {}).get('available'):
             # Preserve the existing playlist when upgrading a screen already on air.
             snapshot = timeline_snapshot(mirror)
-            timeline = {**snapshot, 'media': scheduled_inputs(self.conductor, snapshot, strict=False)}
+            media, _ = scheduled_inputs(self.conductor, snapshot)
+            timeline = {**snapshot, 'media': media}
             migrated = mirror_collection.update_one(
                 {'_id': self.mirror_id, 'hls_timeline': {'$exists': False}},
                 {'$set': {'hls_timeline': timeline}},
