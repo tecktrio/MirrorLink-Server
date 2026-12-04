@@ -109,11 +109,7 @@ class MirrorConductor:
         except Exception as exc:
             print(f"[MQTT] Publish error mirror={self.mirror_id} event={event_type}: {exc}", flush=True)
 
-    def get_active_contents(self, mirror):
-        disabled_set = {str(d) for d in mirror.get('disabled_contents', [])}
-        content_durations = mirror.get('content_durations', {})
-        photo_duration = mirror.get('photo_duration', 5)
-        
+    def get_active_content_ids(self, mirror):
         # Check if timeslots exist on mirror
         timeslots = mirror.get('timeslots', [])
         target_content_ids = mirror.get('contents', [])
@@ -183,6 +179,13 @@ class MirrorConductor:
             else:
                 target_content_ids = mirror.get('contents', [])
 
+        return target_content_ids
+
+    def get_active_contents(self, mirror, content_ids=None):
+        disabled_set = {str(d) for d in mirror.get('disabled_contents', [])}
+        content_durations = mirror.get('content_durations', {})
+        photo_duration = mirror.get('photo_duration', 5)
+        target_content_ids = self.get_active_content_ids(mirror) if content_ids is None else content_ids
         content_list = []
         for cid in target_content_ids:
             if str(cid) in disabled_set:

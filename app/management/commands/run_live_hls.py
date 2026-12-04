@@ -20,7 +20,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.views import get_owner_by_admin_id, plan_is_active
 from app.conductor import MirrorConductor
-from app.live_hls import manifest_key, program_date, signed_url
+from app.live_hls import manifest_key, program_date, signed_url, timeline_snapshot
 from app.models import mirror_collection
 from s3_config import (
     AWS_S3_CUSTOM_DOMAIN, AWS_S3_REGION_NAME, AWS_STORAGE_BUCKET_NAME, BASE_DIR,
@@ -108,11 +108,11 @@ def build_segments(client, item, revision):
         return segments
 
 
-def playlist_inputs(conductor, mirror):
+def playlist_inputs(conductor, mirror, content_ids=None):
     # Explicit overrides are tracked separately from duration estimates reported by legacy TVs.
     trims = mirror.get('hls_video_trims', {})
     items = []
-    for content in conductor.get_active_contents(mirror):
+    for content in conductor.get_active_contents(mirror, content_ids):
         url = content.get('content_url')
         if not url:
             url = ''
@@ -125,12 +125,34 @@ def playlist_inputs(conductor, mirror):
     return tuple(items)
 
 
+def scheduled_inputs(conductor, timeline, strict=True):
+    slots = [slot for slot in timeline['timeslots'] if isinstance(slot, dict)]
+    has_default = any(slot.get('is_default') or slot.get('id') == 'default' for slot in slots)
+    content_ids = [] if has_default else list(timeline['contents'])
+    for slot in slots:
+        content_ids.extend(slot.get('contents') or [])
+    disabled = {str(value) for value in timeline['disabled_contents']}
+    ordered = list(dict.fromkeys(str(value) for value in content_ids if str(value) not in disabled))
+    media = playlist_inputs(conductor, timeline, ordered)
+    if strict and len(media) != len(ordered):
+        raise ValueError('A scheduled item no longer exists or could not be loaded.')
+    return media
+
+
+def current_playlist(conductor, timeline):
+    if not timeline:
+        return ()
+    items = {item[0]: tuple(item) for item in timeline['media']}
+    return tuple(items[str(cid)] for cid in conductor.get_active_content_ids(timeline) if str(cid) in items)
+
+
 class Channel:
-    def __init__(self, mirror_id, client, pool):
+    def __init__(self, mirror_id, client, pool, publish_pool):
         self.mirror_id = mirror_id
         self.client = client
         self.conductor = MirrorConductor(mirror_id)
         self.pool = pool
+        self.publish_pool = publish_pool
         self.generation = uuid4().hex
         self.active_inputs = self.pending_inputs = self.failed_inputs = None
         self.future = None
@@ -148,6 +170,10 @@ class Channel:
         self.next_inspection = 0
         self.eligible = False
         self.retry_at = 0
+        self.account_active = False
+        self.publish_id = None
+        self.publish_future = None
+        self.bootstrapped = False
 
     def prepare(self, inputs):
         segments = []
@@ -156,6 +182,85 @@ class Channel:
             positions.setdefault(content_id, len(segments))
             segments.extend(build_segments(self.client, (url, is_video, duration), uuid4().hex))
         return segments, positions
+
+    def publish_timeline(self, job):
+        attempt = uuid4().hex
+        job_filter = {'_id': self.mirror_id, 'hls_publish.id': job['id']}
+        claimed = mirror_collection.update_one(
+            {**job_filter, 'hls_publish.state': {'$in': ['queued', 'preparing']}},
+            {'$set': {'hls_publish.state': 'preparing', 'hls_publish.attempt': attempt,
+                      'hls_publish.completed': 0, 'hls_publish.total': None}},
+        )
+        if not claimed.matched_count:
+            return
+        progress_filter = {**job_filter, 'hls_publish.attempt': attempt}
+        timeline = job['timeline']
+        failed_id = None
+        try:
+            media = scheduled_inputs(self.conductor, timeline)
+            mirror_collection.update_one(progress_filter, {'$set': {'hls_publish.total': len(media)}})
+            for index, (content_id, url, is_video, duration) in enumerate(media, 1):
+                failed_id = content_id
+                progress = mirror_collection.update_one(
+                    progress_filter, {'$set': {'hls_publish.current_item_id': content_id}}
+                )
+                if not progress.matched_count:
+                    return
+                build_segments(self.client, (url, is_video, duration), uuid4().hex)
+                progress = mirror_collection.update_one(
+                    progress_filter, {'$set': {'hls_publish.completed': index}}
+                )
+                if not progress.matched_count:
+                    return
+            updated_job = {'id': job['id'], 'state': 'ready', 'completed': len(media), 'total': len(media)}
+            mirror_collection.update_one(progress_filter, {'$set': {
+                'hls_timeline': {**timeline, 'media': media},
+                'hls_publish': updated_job,
+            }})
+        except Exception as error:
+            if isinstance(error, subprocess.CalledProcessError):
+                logger.error('FFmpeg could not prepare content %s: %s', failed_id, error.stderr)
+            else:
+                logger.exception('Screen update failed for screen %s, content %s', self.mirror_id, failed_id)
+            message = 'A scheduled item could not be converted.' if failed_id else 'The scheduled media could not be loaded.'
+            mirror_collection.update_one(progress_filter, {'$set': {
+                'hls_publish.state': 'error',
+                'hls_publish.error': message,
+                'hls_publish.failed_item_id': failed_id,
+            }})
+
+    def inspect_timeline(self, mirror):
+        self.account_active = plan_is_active(get_owner_by_admin_id(mirror.get('administrator_id')))
+        self.eligible = (
+            self.account_active and mirror.get('is_active') is not False
+            and str(mirror.get('status', '')).lower() not in ('inactive', 'disabled')
+        )
+        timeline = mirror.get('hls_timeline')
+        if not self.bootstrapped and timeline is None and (mirror.get('live_hls') or {}).get('available'):
+            # Preserve the existing playlist when upgrading a screen already on air.
+            snapshot = timeline_snapshot(mirror)
+            timeline = {**snapshot, 'media': scheduled_inputs(self.conductor, snapshot, strict=False)}
+            migrated = mirror_collection.update_one(
+                {'_id': self.mirror_id, 'hls_timeline': {'$exists': False}},
+                {'$set': {'hls_timeline': timeline}},
+            )
+            if not migrated.matched_count:
+                timeline = None
+        self.bootstrapped = True
+        self.inputs = current_playlist(self.conductor, timeline) if self.eligible else ()
+
+    def inspect_update(self, job):
+        if self.publish_future is not None and self.publish_future.done():
+            try:
+                self.publish_future.result()
+            except Exception:
+                logger.exception('Could not record screen update for %s', self.mirror_id)
+                self.publish_id = None
+            self.publish_future = None
+        if (self.account_active and self.publish_future is None and job
+                and job.get('state') in ('queued', 'preparing') and job['id'] != self.publish_id):
+            self.publish_id = job['id']
+            self.publish_future = self.publish_pool.submit(self.publish_timeline, job)
 
     def status(self, state, available=False):
         now = time.time()
@@ -192,12 +297,8 @@ class Channel:
     def tick(self, mirror):
         now = time.time()
         if now >= self.next_inspection:
-            self.eligible = (
-                mirror.get('is_active') is not False
-                and str(mirror.get('status', '')).lower() not in ('inactive', 'disabled')
-                and plan_is_active(get_owner_by_admin_id(mirror.get('administrator_id')))
-            )
-            self.inputs = playlist_inputs(self.conductor, mirror) if self.eligible else ()
+            self.inspect_timeline(mirror)
+            self.inspect_update(mirror.get('hls_publish'))
             self.next_inspection = now + 2
         if not self.eligible:
             if self.window:
@@ -308,6 +409,8 @@ class Command(BaseCommand):
         renewal = {}
         refresh_at = 0
         pool = ThreadPoolExecutor(max_workers=2)
+        # Long draft conversions must not queue ahead of live schedule changes.
+        publish_pool = ThreadPoolExecutor(max_workers=2)
         try:
             while not stopping.wait(0.25):
                 now = time.monotonic()
@@ -336,7 +439,7 @@ class Command(BaseCommand):
                             continue
                         renewal[mirror_id] = time.monotonic() + 15
                         if mirror_id not in channels:
-                            channels[mirror_id] = Channel(mirror_id, client, pool)
+                            channels[mirror_id] = Channel(mirror_id, client, pool, publish_pool)
                     channel = channels.get(mirror_id)
                     if channel is None:
                         continue
@@ -354,3 +457,4 @@ class Command(BaseCommand):
                 leases.delete_many({'owner': owner})
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
+                publish_pool.shutdown(wait=False, cancel_futures=True)

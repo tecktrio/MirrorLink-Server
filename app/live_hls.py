@@ -29,5 +29,31 @@ def playback_status(mirror, include_url=False):
     return result
 
 
+def timeline_snapshot(mirror):
+    return {
+        'administrator_id': mirror.get('administrator_id'),
+        'contents': mirror.get('contents') or [],
+        'timeslots': mirror.get('timeslots') or [],
+        'disabled_contents': mirror.get('disabled_contents') or [],
+        'content_durations': mirror.get('content_durations') or {},
+        'hls_video_trims': mirror.get('hls_video_trims') or {},
+        'photo_duration': mirror.get('photo_duration') or 5,
+        'timezone': mirror.get('timezone'),
+    }
+
+
+def screen_update_status(mirror):
+    job = mirror.get('hls_publish') or {}
+    return {
+        'id': job.get('id'),
+        'state': job.get('state', 'idle'),
+        'completed': job.get('completed', 0),
+        'total': job.get('total'),
+        'error': job.get('error'),
+        'currentItemId': job.get('current_item_id'),
+        'failedItemId': job.get('failed_item_id'),
+    }
+
+
 def program_date(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec='milliseconds')

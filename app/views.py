@@ -24,7 +24,7 @@ from django.views import View
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
-from .live_hls import playback_status
+from .live_hls import playback_status, screen_update_status, timeline_snapshot
 from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_as_content
 from .screen_pairing import claim_pairing, pairing_status, start_pairing
 from .qr_folders import PRIVATE_SERVICES, manage_folders, public_folder
@@ -2148,6 +2148,7 @@ class Administrator(APIView):
 
             current_time = time.time()
             res = mirror_collection.insert_one({
+                'hls_timeline': {},
                 "mirror_name": mirror_name,
                 "mirror_description": mirror_description,
                 "administrator_id": ObjectId(administrator_id),
@@ -2408,6 +2409,35 @@ class Administrator(APIView):
                 'mirror_id': str(mirror.get('_id'))
             }, status=200)
 
+        elif service in ('UpdateScreen', 'GetScreenUpdateStatus'):
+            login_key = request.data.get('login_key')
+            administrator = get_administrator(login_key) if isinstance(login_key, str) else None
+            if not administrator:
+                return Response({'status_text': 'Please sign in.'}, status=401)
+            mirror = owned_screen(request.data.get('mirror_id'), administrator['_id'])
+            if not mirror:
+                return Response({'status_text': 'Screen not found.'}, status=404)
+            if service == 'UpdateScreen':
+                if not plan_is_active(administrator):
+                    return Response({'status_text': 'Activate a subscription to publish this screen.'}, status=402)
+                job = {
+                    'id': uuid.uuid4().hex,
+                    'state': 'queued',
+                    'completed': 0,
+                    'timeline': timeline_snapshot(mirror),
+                }
+                result = mirror_collection.update_one(
+                    {'_id': mirror['_id'], 'hls_publish.state': {'$nin': ['queued', 'preparing']}},
+                    {'$set': {'hls_publish': job}},
+                )
+                if result.modified_count:
+                    mirror['hls_publish'] = job
+                else:
+                    mirror = mirror_collection.find_one({'_id': mirror['_id']})
+                    if not mirror:
+                        return Response({'status_text': 'Screen not found.'}, status=404)
+            return Response({'update': screen_update_status(mirror)}, headers={'Cache-Control': 'no-store'})
+
         elif service in ['GetMirrorLiveStatus', 'GetMirrorStatus']:
             mirror_id = request.data.get('mirror_id')
             if not mirror_id:
@@ -2592,6 +2622,7 @@ class Mirror(APIView):
                 }) >= limits['mirrors_per_site']:
                     return Response({'status_code': 400, 'status_text': f"This plan allows up to {limits['mirrors_per_site']} mirror{'s' if limits['mirrors_per_site'] > 1 else ''} per site."}, status=400)
                 mirror_data = {
+                    'hls_timeline': {},
                     "username": username,
                     "password": password,
                     "site_id": site.get("_id") if site else None,
