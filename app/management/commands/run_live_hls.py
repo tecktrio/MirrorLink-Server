@@ -3,12 +3,14 @@ import json
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
@@ -286,43 +288,69 @@ class Channel:
 
 
 class Command(BaseCommand):
-    help = 'Publish direct S3 HLS for the explicitly configured pilot screens.'
+    help = 'Publish the direct S3 HLS feeds for MirrorLink screens.'
 
     def handle(self, *args, **options):
-        ids = os.getenv('MIRRORLINK_HLS_SCREENS', '').split()
-        if not ids or not all(ObjectId.is_valid(value) for value in ids):
-            raise CommandError('Set MIRRORLINK_HLS_SCREENS to space-separated screen IDs.')
+        scope = os.getenv('MIRRORLINK_HLS_SCREENS', '').split()
+        if not all(ObjectId.is_valid(value) for value in scope):
+            raise CommandError('MIRRORLINK_HLS_SCREENS must contain space-separated screen IDs.')
         client = get_s3_client()
         if not BUCKET or not client or not all(shutil.which(tool) for tool in ('ffmpeg', 'ffprobe')):
             raise CommandError('Configured S3 storage, FFmpeg with libx264, and FFprobe are required.')
 
-        # A dedicated collection avoids type clashes with existing screen IDs.
+        query = {'_id': {'$in': [item for value in scope for item in (ObjectId(value), value)]}} if scope else {}
         leases = mirror_collection.database['live_hls_leases']
         owner = uuid4().hex
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            channels = {ObjectId(value): Channel(ObjectId(value), client, pool) for value in ids}
-            try:
-                while True:
-                    time.sleep(0.25)
-                    for mirror_id, channel in channels.items():
-                        now = time.time()
+        stopping = Event()
+        old_handler = signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+        channels = {}
+        mirrors = {}
+        renewal = {}
+        refresh_at = 0
+        pool = ThreadPoolExecutor(max_workers=2)
+        try:
+            while not stopping.wait(0.25):
+                now = time.monotonic()
+                if now >= refresh_at:
+                    mirrors = {mirror['_id']: mirror for mirror in mirror_collection.find(query)}
+                    refresh_at = now + 2
+                    for mirror_id in set(renewal) - mirrors.keys():
+                        channel = channels.pop(mirror_id, None)
+                        if channel and channel.window:
+                            client.delete_object(Bucket=BUCKET, Key=manifest_key(mirror_id, channel.generation))
+                        leases.delete_one({'_id': mirror_id, 'owner': owner})
+                        renewal.pop(mirror_id)
+                for mirror_id, mirror in mirrors.items():
+                    if not ObjectId.is_valid(mirror_id):
+                        continue
+                    if time.monotonic() >= renewal.get(mirror_id, 0):
+                        timestamp = time.time()
                         try:
                             leases.update_one(
-                                {'_id': mirror_id, '$or': [{'owner': owner}, {'expires': {'$lt': now}}]},
-                                {'$set': {'owner': owner, 'expires': now + 60}}, upsert=True,
+                                {'_id': mirror_id, '$or': [{'owner': owner}, {'expires': {'$lt': timestamp}}]},
+                                {'$set': {'owner': owner, 'expires': timestamp + 60}}, upsert=True,
                             )
                         except DuplicateKeyError:
+                            channels.pop(mirror_id, None)
+                            renewal[mirror_id] = time.monotonic() + 2
                             continue
-                        mirror = mirror_collection.find_one({'_id': mirror_id})
-                        if mirror:
-                            try:
-                                channel.tick(mirror)
-                            except Exception:
-                                logger.exception('HLS publishing failed for screen %s', mirror_id)
-                                channel.status('error')
-                                channel.refresh_at = 0
-                                time.sleep(1)
-            except KeyboardInterrupt:
-                pass
-            finally:
+                        renewal[mirror_id] = time.monotonic() + 15
+                        if mirror_id not in channels:
+                            channels[mirror_id] = Channel(mirror_id, client, pool)
+                    channel = channels.get(mirror_id)
+                    if channel is None:
+                        continue
+                    try:
+                        channel.tick(mirror)
+                    except Exception:
+                        logger.exception('HLS publishing failed for screen %s', mirror_id)
+                        channel.status('error')
+                        channel.refresh_at = 0
+        except KeyboardInterrupt:
+            pass
+        finally:
+            signal.signal(signal.SIGTERM, old_handler)
+            try:
                 leases.delete_many({'owner': owner})
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)

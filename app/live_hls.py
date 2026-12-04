@@ -1,13 +1,8 @@
-"""Shared state for the opt-in, direct-to-S3 HLS pilot."""
-import os
+"""Shared state for the direct-to-S3 live streams."""
 import time
 from datetime import datetime, timezone
 
 from s3_config import AWS_STORAGE_BUCKET_NAME, get_s3_client
-
-
-def enabled(mirror):
-    return str(mirror['_id']) in os.getenv('MIRRORLINK_HLS_SCREENS', '').split()
 
 
 def manifest_key(mirror_id, generation):
@@ -21,8 +16,6 @@ def signed_url(key, lifetime):
 
 
 def playback_status(mirror, include_url=False):
-    if not enabled(mirror):
-        return {'state': 'disabled'}
     status = mirror.get('live_hls', {})
     updated = status.get('updated', 0)
     available = bool(status.get('available')) and time.time() - updated < 20

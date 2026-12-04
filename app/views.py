@@ -2,8 +2,6 @@ import base64
 import os
 import time
 import json
-import queue
-import asyncio
 import hashlib
 import secrets
 import re
@@ -21,6 +19,8 @@ from bson import ObjectId
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
 from django.contrib.auth.hashers import make_password, check_password
+from django.http import JsonResponse
+from django.views import View
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
@@ -1101,11 +1101,6 @@ class Administrator(APIView):
 
                 mirror_collection.update_one({'_id': mirror['_id']}, {'$set': update_fields})
 
-                try:
-                    from app.conductor import get_or_create_conductor
-                    get_or_create_conductor(mirror['_id']).notify_state_change()
-                except Exception:
-                    pass
 
                 # Broadcast reload event to active viewers and Virtual Screen
                 try:
@@ -1406,11 +1401,6 @@ class Administrator(APIView):
                             'last_refresh_timestamp': time.time()
                         }, '$addToSet': {'library_contents': {'$each': [str(cid) for cid in new_assigned]}}}
                     )
-                    try:
-                        from app.conductor import get_or_create_conductor
-                        get_or_create_conductor(mirror['_id']).notify_state_change()
-                    except Exception:
-                        pass
                     return Response({'status_text': 'Contents added to mirror successfully', 'status_code': 200, 'timeslots': timeslots})
                 return Response({'status_text': 'Mirror not found', 'status_code': 404}, status=404)
             return Response({'status_text': 'Invalid key or mirror_id', 'status_code': 400}, status=400)
@@ -1474,11 +1464,6 @@ class Administrator(APIView):
                     )
 
                     # Broadcast reload event to active viewers and Virtual Screen
-                    try:
-                        from app.conductor import get_or_create_conductor
-                        get_or_create_conductor(mirror['_id']).notify_state_change()
-                    except Exception:
-                        pass
                     try:
                         from channels.layers import get_channel_layer
                         from asgiref.sync import async_to_sync
@@ -1853,11 +1838,6 @@ class Administrator(APIView):
             )
 
             try:
-                from app.conductor import get_or_create_conductor
-                get_or_create_conductor(mirror['_id']).notify_state_change()
-            except Exception:
-                pass
-            try:
                 from channels.layers import get_channel_layer
                 from asgiref.sync import async_to_sync
                 channel_layer = get_channel_layer()
@@ -2226,14 +2206,10 @@ class Administrator(APIView):
             try:
                 from app.conductor import get_or_create_conductor
                 conductor = get_or_create_conductor(mirror_object_id)
-                conductor.notify_state_change()
-                if is_active:
-                    conductor.start()
-                    fresh_mirror = mirror_collection.find_one({'_id': mirror_object_id})
-                    if fresh_mirror:
-                        conductor.publish('init', conductor.get_initial_state(fresh_mirror), retain=True)
-                else:
+                if not is_active:
                     conductor.publish('eligibility_status', {'status_code': 600, 'status_text': 'Mirror is inactive'}, retain=True)
+                else:
+                    conductor.publish('eligibility_status', {'status_code': 200, 'status_text': 'Mirror is active'}, retain=True)
             except Exception as exc:
                 print(f"Mirror status playback update notice: {exc}", flush=True)
             return Response({'status_code': 200, 'status_text': 'Mirror status updated.', 'is_active': is_active})
@@ -2413,18 +2389,17 @@ class Administrator(APIView):
             except Exception as e:
                 print(f"Playback control broadcast notice: {e}")
 
-            # Instantly broadcast playback change to all SSE connected screens
+            # MQTT carries playback controls for integrations.
             try:
                 from app.conductor import get_or_create_conductor
                 conductor = get_or_create_conductor(mirror['_id'])
-                conductor.broadcast('playback_control', {
+                conductor.publish('playback_control', {
                     'action': new_state,
                     'mirror_id': str(mirror.get('_id')),
                     'timestamp': current_time
-                })
-                conductor.notify_state_change()
+                }, retain=True)
             except Exception as e:
-                print(f"SSE playback control notice: {e}")
+                print(f"MQTT playback control notice: {e}")
 
             return Response({
                 'status_text': f'Playback state set to {new_state}',
@@ -2542,31 +2517,6 @@ class Administrator(APIView):
             except Exception as e:
                 print(f"Sync broadcast notice: {e}")
 
-            # Keep the web virtual screen and physical viewers on the same
-            # MQTT trigger path for an operator-selected slide.
-            try:
-                from app.conductor import get_or_create_conductor
-                conductor = get_or_create_conductor(mirror.get('_id'))
-                item = None
-                if sync_cid:
-                    try:
-                        item_doc = find_playlist_content(ObjectId(str(sync_cid)), mirror.get('administrator_id'))
-                        item = serialize_doc(dict(item_doc)) if item_doc else None
-                    except Exception:
-                        item = None
-                if item:
-                    conductor.broadcast('slide_change', {
-                        'index': sync_index,
-                        'content_id': str(sync_cid),
-                        'content_url': item.get('content_url'),
-                        'content_format': item.get('content_format'),
-                        'content': item,
-                        'duration': int(mirror.get('content_durations', {}).get(str(sync_cid), mirror.get('photo_duration', 5))),
-                        'timestamp': current_time
-                    })
-            except Exception as e:
-                print(f"MQTT sync trigger notice: {e}")
-
             return Response({
                 'status_text': 'Sync signal broadcast to connected mirrors',
                 'status_code': 200,
@@ -2593,133 +2543,30 @@ class Mirror(APIView):
         if service == 'PairingStatus':
             return pairing_status(request.data)
 
-        if service == 'GetLiveStream':
-            mirror = display_screen(request.data.get('mirror_id'))
+        if service in ('GetLiveStream', 'login', 'ConnectMirror', 'StreamMirror'):
+            mirror_id = request.data.get('mirror_id')
+            if mirror_id == DEMO_MIRROR_ID:
+                return Response({'status_text': 'The demo does not have a live HLS feed.'}, status=410)
+            mirror = display_screen(mirror_id)
             if not mirror:
                 return Response({'status_text': 'Screen not found'}, status=404)
             if mirror.get('is_active') is False or str(mirror.get('status', '')).lower() in ('inactive', 'disabled'):
                 return Response({'status_text': 'Screen is inactive'}, status=423)
             if not plan_is_active(get_owner_by_admin_id(mirror.get('administrator_id'))):
                 return Response({'status_text': 'Subscription required'}, status=402)
+            if service != 'GetLiveStream':
+                mirror_collection.update_one(
+                    {'_id': mirror['_id']}, {'$set': {'last_active_timestamp': time.time()}}
+                )
             return Response({
+                'status_code': 200,
+                'status_text': 'ok',
+                'mirror_id': str(mirror['_id']),
+                'mirror_name': mirror.get('mirror_name', ''),
                 'stream': playback_status(mirror, include_url=True),
                 'playback_state': mirror.get('playback_state', 'playing'),
             }, headers={'Cache-Control': 'no-store'})
 
-        if service == 'login':
-            mirror_id = request.data.get('mirror_id')
-            mirror = display_screen(mirror_id)
-            if mirror_id == DEMO_MIRROR_ID:
-                return Response({
-                    'status_text': 'ok',
-                    'status_code': 200,
-                    'mirror_id': 'demo_screen_mock_id',
-                    'mirror_name': 'demo',
-                    'photo_duration': 3,
-                    'active_content_index': 0,
-                    'sync_timestamp': 0,
-                    'playback_state': 'playing',
-                    'data': [
-                        {
-                            '_id': 'demo_content_vid_1',
-                            'administrator_id': 'demo_admin',
-                            'mirror_id': 'demo_screen_mock_id',
-                            'content_title': 'Content 1',
-                            'content_description': 'Demo Video 1',
-                            'content_url': 'https://screenpilot.bigburry.com/testvid1.mp4',
-                            'content_format': 'mp4',
-                            'is_active': True,
-                            'order': 1,
-                            'duration': 3
-                        },
-                        {
-                            '_id': 'demo_content_vid_2',
-                            'administrator_id': 'demo_admin',
-                            'mirror_id': 'demo_screen_mock_id',
-                            'content_title': 'Content 2',
-                            'content_description': 'Demo Video 2',
-                            'content_url': 'https://screenpilot.bigburry.com/testvid2.mp4',
-                            'content_format': 'mp4',
-                            'is_active': True,
-                            'order': 2,
-                            'duration': 3
-                        },
-                        {
-                            '_id': 'demo_content_vid_3',
-                            'administrator_id': 'demo_admin',
-                            'mirror_id': 'demo_screen_mock_id',
-                            'content_title': 'Content 3',
-                            'content_description': 'Demo Video 3',
-                            'content_url': 'https://screenpilot.bigburry.com/testvid3.mp4',
-                            'content_format': 'mp4',
-                            'is_active': True,
-                            'order': 3,
-                            'duration': 3
-                        }
-                    ]
-                })
-
-            if mirror:
-                mirror_status = str(mirror.get('status', '')).strip().lower()
-                if mirror.get('is_active') is False or mirror_status in ('inactive', 'disabled'):
-                    return Response({
-                        'status_text': 'This mirror is inactive. Reactivate it in the MirrorLink control panel to resume playback.',
-                        'status_code': 423,
-                        'mirror_active': False,
-                        'mirror_id': str(mirror.get('_id')),
-                    }, status=423)
-                owner = get_owner_by_admin_id(mirror.get('administrator_id'))
-                if not plan_is_active(owner):
-                    return Response({'status_text': 'This mirror is in setup mode. Subscribe to activate live playback.', 'status_code': 402, 'plan_active': False, 'mirror_id': str(mirror.get('_id'))}, status=402)
-                current_time = time.time()
-                mirror_collection.update_one(
-                    {'_id': mirror.get('_id')},
-                    {'$set': {'last_active_timestamp': current_time, 'status': 'active'}}
-                )
-                # Start the per-mirror server playback clock from the login
-                # branch that actually handles viewer service='login'.
-                try:
-                    from app.conductor import get_or_create_conductor
-                    get_or_create_conductor(mirror.get('_id')).start()
-                except Exception as exc:
-                    print(f"Virtual screen startup notice: {exc}", flush=True)
-                photo_duration = mirror.get('photo_duration', 5)
-                content_durations = mirror.get('content_durations', {})
-                disabled_set = {str(d) for d in mirror.get('disabled_contents', [])}
-                content_list = []
-                for cid in mirror.get('contents', []):
-                    if str(cid) in disabled_set:
-                        continue
-                    try:
-                        c_doc = find_playlist_content(ObjectId(cid), mirror.get('administrator_id'))
-                        if c_doc:
-                            c = dict(c_doc)
-                            if '_id' in c:
-                                c['_id'] = str(c['_id'])
-                            if 'mirror_id' in c and c['mirror_id']:
-                                c['mirror_id'] = str(c['mirror_id'])
-                            if 'site_id' in c and c['site_id']:
-                                c['site_id'] = str(c['site_id'])
-                            if 'administrator_id' in c:
-                                c['administrator_id'] = str(c['administrator_id'])
-                            c['duration'] = int(content_durations.get(str(cid), photo_duration))
-                            content_list.append(c)
-                    except Exception:
-                        pass
-                return Response({
-                    'status_text': 'ok',
-                    'status_code': 200,
-                    'mirror_id': str(mirror.get('_id')),
-                    'mirror_name': mirror.get('mirror_name', ''),
-                    'photo_duration': photo_duration,
-                    'active_content_index': mirror.get('active_content_index', 0),
-                    'sync_timestamp': mirror.get('last_sync_timestamp', 0),
-                    'playback_state': mirror.get('playback_state', 'playing'),
-                    'stream': playback_status(mirror, include_url=True),
-                    'data': content_list
-                })
-            return Response({'status_text': 'Screen not found.', 'status_code': 404}, status=404)
-            
         elif service == 'register':
             required_data = ['username', 'password', 'site_name', 'administrator_username', 'mirror_name']
             if not all(field in request.data for field in required_data):
@@ -2760,135 +2607,14 @@ class Mirror(APIView):
                 return Response({'status_text': 'Registered Successfully', 'status_code': 200})
             return Response({'status_text': 'UnAuthorised', 'status_code': 401}, status=401)
 
-        elif service in ['CheckMirrorUpdate', 'GetMirrorUpdate', 'GetMirrorContents', 'login', 'ConnectMirror', 'StreamMirror']:
-            mirror = display_screen(request.data.get('mirror_id'))
-            if not mirror:
-                return Response({'status_text': 'Screen not found.', 'status_code': 404}, status=404)
-
-            owner = get_owner_by_admin_id(mirror.get('administrator_id'))
-            if mirror.get('is_active') is False or str(mirror.get('status', '')).lower() in ('inactive', 'disabled'):
-                return Response({'status_text': 'This mirror is inactive and cannot play content.', 'status_code': 423, 'mirror_active': False}, status=423)
-            if not plan_is_active(owner):
-                return Response({'status_text': 'This mirror is in setup mode. Subscribe to activate live playback.', 'status_code': 402, 'plan_active': False, 'mirror_id': str(mirror.get('_id'))}, status=402)
-            
-            disabled_set = {str(d) for d in mirror.get('disabled_contents', [])}
-            content_durations = mirror.get('content_durations', {})
-            photo_duration = mirror.get('photo_duration', 5)
-            content_list = []
-            for cid in mirror.get('contents', []):
-                if str(cid) in disabled_set:
-                    continue
-                try:
-                    c_doc = find_playlist_content(ObjectId(cid), mirror.get('administrator_id'))
-                    if c_doc:
-                        c = dict(c_doc)
-                        if '_id' in c: c['_id'] = str(c['_id'])
-                        if 'mirror_id' in c and c['mirror_id']: c['mirror_id'] = str(c['mirror_id'])
-                        if 'site_id' in c and c['site_id']: c['site_id'] = str(c['site_id'])
-                        if 'administrator_id' in c: c['administrator_id'] = str(c['administrator_id'])
-                        c['duration'] = int(content_durations.get(str(cid), photo_duration))
-                        content_list.append(c)
-                except Exception:
-                    pass
-
-            current_time = time.time()
-            mirror_collection.update_one({'_id': mirror.get('_id')}, {'$set': {'last_active_timestamp': current_time, 'status': 'active'}})
-            # A logged-in display activates its server-side virtual screen clock.
-            # The clock publishes each next-content trigger to the mirror MQTT topic.
-            try:
-                from app.conductor import get_or_create_conductor
-                get_or_create_conductor(mirror.get('_id')).start()
-            except Exception as exc:
-                print(f"Virtual screen startup notice: {exc}")
-
+        elif service in (
+            'CheckMirrorUpdate', 'GetMirrorUpdate', 'GetMirrorContents',
+            'ReportContentDuration', 'UpdateActiveSlide', 'ReportActiveSlide', 'SlideChanged',
+        ):
             return Response({
-                'status_text': 'ok',
-                'status_code': 200,
-                'last_refresh_timestamp': mirror.get('last_refresh_timestamp', 0),
-                'mirror_id': str(mirror.get('_id')),
-                'playback_state': mirror.get('playback_state', 'playing'),
-                'photo_duration': photo_duration,
-                'active_content_id': mirror.get('active_content_id'),
-                'active_content_index': mirror.get('active_content_index', 0),
-                'sync_timestamp': mirror.get('sync_timestamp', 0),
-                'transitions': mirror.get('transitions', []),
-                'data': content_list
-            }, status=200)
-
-        elif service == 'ReportContentDuration':
-            mirror_id = request.data.get('mirror_id')
-            content_id = request.data.get('content_id')
-            duration = request.data.get('duration')
-            try:
-                duration = max(1, int(float(duration)))
-                mirror = mirror_collection.find_one({'_id': ObjectId(mirror_id)})
-                if not mirror or not content_id:
-                    raise ValueError('missing mirror or content')
-                previous = int(mirror.get('content_durations', {}).get(str(content_id), 0) or 0)
-                if abs(previous - duration) > 1:
-                    mirror_collection.update_one(
-                        {'_id': mirror['_id']},
-                        {'$set': {f'content_durations.{content_id}': duration}}
-                    )
-                    from app.conductor import notify_mirror_updated
-                    notify_mirror_updated(mirror['_id'])
-                return Response({'status_text': 'Video duration recorded', 'status_code': 200})
-            except Exception as exc:
-                return Response({'status_text': f'Invalid video duration report: {exc}', 'status_code': 400}, status=400)
-
-        elif service in ['UpdateActiveSlide', 'ReportActiveSlide', 'SlideChanged']:
-            mirror = display_screen(request.data.get('mirror_id'))
-            content_id = request.data.get('content_id')
-            index = request.data.get('index', 0)
-
-            if not mirror:
-                return Response({'status_text': 'Mirror not found', 'status_code': 404}, status=404)
-
-            current_time = time.time()
-            cid_str = str(content_id) if content_id else None
-            idx_val = int(index) if index is not None else 0
-
-            mirror_collection.update_one(
-                {'_id': mirror.get('_id')},
-                {'$set': {
-                    'active_content_id': cid_str,
-                    'active_content_index': idx_val,
-                    'last_active_timestamp': current_time,
-                    'sync_timestamp': current_time,
-                    'slide_start_timestamp': current_time
-                }}
-            )
-
-            # Broadcast sync message to all other connected mirrors
-            try:
-                from channels.layers import get_channel_layer
-                from asgiref.sync import async_to_sync
-                channel_layer = get_channel_layer()
-                if channel_layer:
-                    msg = {
-                        'type': 'update.mirror',
-                        'data': {
-                            'service': 'SyncSlide',
-                            'source_mirror_id': str(mirror.get('_id')),
-                            'site_id': str(mirror.get('site_id')) if mirror.get('site_id') else None,
-                            'content_id': cid_str,
-                            'index': idx_val,
-                            'timestamp': current_time
-                        }
-                    }
-                    async_to_sync(channel_layer.group_send)(f"mirror_{str(mirror.get('_id'))}", msg)
-                    async_to_sync(channel_layer.group_send)("mirror_group", msg)
-            except Exception:
-                pass
-
-            return Response({
-                'status_text': 'Slide reported successfully',
-                'status_code': 200,
-                'mirror_id': str(mirror.get('_id')),
-                'active_content_id': cid_str,
-                'active_content_index': idx_val,
-                'sync_timestamp': current_time
-            }, status=200)
+                'status_text': 'Update the viewer to play this screen over HLS.',
+                'status_code': 410,
+            }, status=410)
 
         return Response({'status_text': 'Unknown service', 'status_code': 400}, status=400)
 
@@ -2896,124 +2622,11 @@ class Mirror(APIView):
         return Response({'status_text': 'ok'}, status=200)
 
 
-from django.views import View
-from django.views.decorators.csrf import csrf_exempt
-from django.utils.decorators import method_decorator
-
-
-@method_decorator(csrf_exempt, name='dispatch')
 class MirrorStreamView(View):
-    """
-    Real-Time Server-Sent Events (SSE) Stream for Display Viewers.
-    Bypasses DRF Content Negotiation to natively support 'Accept: text/event-stream'.
-    The server holds a persistent HTTP connection to every display, pushing
-    synchronized slide transitions and playback commands to 100+ screens simultaneously.
-    """
+    """Direct legacy slide-event clients to the live HLS endpoint."""
 
-    def options(self, request, *args, **kwargs):
-        from django.http import HttpResponse
-        response = HttpResponse()
-        response['Access-Control-Allow-Origin'] = '*'
-        response['Access-Control-Allow-Headers'] = '*'
-        response['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
-        return response
-
-    def get(self, request, *args, **kwargs):
-        from django.http import StreamingHttpResponse, HttpResponse
-        from app.conductor import get_or_create_conductor
-        import queue
-
-        mirror_id = request.GET.get('mirror_id')
-        mirror = display_screen(mirror_id)
-        if mirror_id == DEMO_MIRROR_ID:
-            async def demo_event_stream():
-                demo_slides = [
-                    {'index': 0, 'content_url': 'https://screenpilot.bigburry.com/testvid1.mp4', 'content_title': 'Content 1', 'duration': 3, 'format': 'mp4'},
-                    {'index': 1, 'content_url': 'https://screenpilot.bigburry.com/testvid2.mp4', 'content_title': 'Content 2', 'duration': 3, 'format': 'mp4'},
-                    {'index': 2, 'content_url': 'https://screenpilot.bigburry.com/testvid3.mp4', 'content_title': 'Content 3', 'duration': 3, 'format': 'mp4'},
-                ]
-                initial_state = {
-                    'mirror_id': 'demo_screen_mock_id',
-                    'mirror_name': 'demo',
-                    'active_content_index': 0,
-                    'playback_state': 'playing',
-                    'photo_duration': 3,
-                    'content': demo_slides[0]
-                }
-                yield f"event: init\ndata: {json.dumps(initial_state)}\n\n"
-                cur_idx = 0
-                while True:
-                    await asyncio.sleep(3)
-                    cur_idx = (cur_idx + 1) % len(demo_slides)
-                    slide_event = {
-                        'index': cur_idx,
-                        'content': demo_slides[cur_idx],
-                        'content_id': f'demo_content_vid_{cur_idx + 1}',
-                        'timestamp': time.time()
-                    }
-                    yield f"event: slide_change\ndata: {json.dumps(slide_event)}\n\n"
-
-            stream_response = StreamingHttpResponse(demo_event_stream(), content_type="text/event-stream")
-            stream_response['Cache-Control'] = 'no-cache'
-            stream_response['X-Accel-Buffering'] = 'no'
-            stream_response['Access-Control-Allow-Origin'] = '*'
-            return stream_response
-
-        if not mirror:
-            resp = HttpResponse(
-                "event: error\ndata: " + json.dumps({'status_code': 404, 'status_text': 'Mirror not found'}) + "\n\n",
-                content_type="text/event-stream",
-                status=404
-            )
-            resp['Access-Control-Allow-Origin'] = '*'
-            return resp
-
-        owner = get_owner_by_admin_id(mirror.get('administrator_id'))
-        if mirror.get('is_active') is False or str(mirror.get('status', '')).lower() in ('inactive', 'disabled'):
-            resp = HttpResponse(
-                "event: error\ndata: " + json.dumps({'status_code': 423, 'status_text': 'This mirror is inactive.'}) + "\n\n",
-                content_type="text/event-stream", status=423
-            )
-            resp['Access-Control-Allow-Origin'] = '*'
-            return resp
-        if not plan_is_active(owner):
-            resp = HttpResponse(
-                "event: error\ndata: " + json.dumps({'status_code': 402, 'status_text': 'Subscribe to activate live playback.'}) + "\n\n",
-                content_type="text/event-stream", status=402
-            )
-            resp['Access-Control-Allow-Origin'] = '*'
-            return resp
-
-        conductor = get_or_create_conductor(mirror['_id'])
-        client_queue = queue.Queue(maxsize=100)
-        conductor.add_listener(client_queue)
-
-        async def event_stream():
-            try:
-                # 1. Send initial state immediately so the viewer displays media without waiting
-                initial_state = await asyncio.to_thread(conductor.get_initial_state, mirror)
-                yield f"event: init\ndata: {json.dumps(initial_state, default=str)}\n\n"
-
-                # 2. Stream synchronized slide triggers pushed by the server conductor
-                while True:
-                    try:
-                        msg = await asyncio.to_thread(client_queue.get, timeout=15)
-                        yield f"event: {msg['event']}\ndata: {json.dumps(msg['data'], default=str)}\n\n"
-                    except queue.Empty:
-                        # Periodic keepalive comment to keep connection alive through Nginx & proxies
-                        yield ": keepalive\n\n"
-            except (GeneratorExit, asyncio.CancelledError):
-                pass
-            except Exception as e:
-                import traceback
-                print(f"[SSE Stream Error]: {traceback.format_exc()}")
-            finally:
-                conductor.remove_listener(client_queue)
-
-        response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
-        response['Cache-Control'] = 'no-cache, no-transform'
-        response['X-Accel-Buffering'] = 'no'  # Disables Nginx response buffering for real-time delivery
-        response['Access-Control-Allow-Origin'] = '*'
-        response['Access-Control-Allow-Headers'] = '*'
-        response['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
-        return response
+    def get(self, request):
+        return JsonResponse({
+            'status_text': 'The slide-event stream is retired. Use GetLiveStream.',
+            'status_code': 410,
+        }, status=410)
