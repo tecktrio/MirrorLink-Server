@@ -51,16 +51,19 @@ def download_source(client, url, destination):
     raise ValueError('Media source is outside configured MirrorLink storage')
 
 
-def build_segments(client, item, revision):
+def build_segments(client, item, revision, on_convert=None):
     url, is_video, duration = item
     signature = json.dumps([item, 3]).encode()
     prefix = f'hls/assets/{hashlib.sha256(signature).hexdigest()}'
     index_key = f'{prefix}/segments.json'
     try:
         with client.get_object(Bucket=BUCKET, Key=index_key)['Body'] as body:
-            return json.load(body)
+            return json.load(body), True
     except client.exceptions.NoSuchKey:
         pass
+
+    if on_convert is not None:
+        on_convert()
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -105,7 +108,7 @@ def build_segments(client, item, revision):
         if not segments:
             raise ValueError('Media produced no playable segments')
         client.put_object(Bucket=BUCKET, Key=index_key, Body=json.dumps(segments), ContentType='application/json')
-        return segments
+        return segments, False
 
 
 def playlist_inputs(conductor, mirror, content_ids=None):
@@ -165,6 +168,11 @@ class Channel:
         self.last_status = 0
         self.last_seek = time.time()
         self.clip_positions = {}
+        self.clips_by_position = {}
+        self.last_content_id = None
+        self.desired_revision = None
+        self.serving_revision = None
+        self.published_revision = None
         self.inputs = ()
         self.next_inspection = 0
         self.eligible = False
@@ -179,7 +187,8 @@ class Channel:
         positions = {}
         for content_id, url, is_video, duration in inputs:
             positions.setdefault(content_id, len(segments))
-            segments.extend(build_segments(self.client, (url, is_video, duration), uuid4().hex))
+            prepared, _ = build_segments(self.client, (url, is_video, duration), uuid4().hex)
+            segments.extend(prepared)
         return segments, positions
 
     def publish_timeline(self, job):
@@ -188,7 +197,8 @@ class Channel:
         claimed = mirror_collection.update_one(
             {**job_filter, 'hls_publish.state': {'$in': ['queued', 'preparing']}},
             {'$set': {'hls_publish.state': 'preparing', 'hls_publish.attempt': attempt,
-                      'hls_publish.completed': 0, 'hls_publish.total': None, 'hls_publish.skipped': 0}},
+                      'hls_publish.completed': 0, 'hls_publish.total': None, 'hls_publish.skipped': 0,
+                      'hls_publish.reused': 0, 'hls_publish.converted': 0}},
         )
         if not claimed.matched_count:
             return
@@ -210,25 +220,40 @@ class Channel:
                         'hls_publish.error': 'The schedule has no available media to publish. Replace the missing items and retry.',
                     }})
                     return
+            reused = converted = 0
             for index, (content_id, url, is_video, duration) in enumerate(media, 1):
                 failed_id = content_id
-                progress = mirror_collection.update_one(
-                    progress_filter, {'$set': {'hls_publish.current_item_id': content_id}}
+
+                def show_conversion():
+                    mirror_collection.update_one(
+                        progress_filter, {'$set': {'hls_publish.current_item_id': content_id}}
+                    )
+
+                _, reused_segments = build_segments(
+                    self.client, (url, is_video, duration), uuid4().hex, on_convert=show_conversion
                 )
+                reused += int(reused_segments)
+                converted += int(not reused_segments)
+                progress = mirror_collection.update_one(progress_filter, {'$set': {
+                    'hls_publish.completed': index, 'hls_publish.current_item_id': None,
+                    'hls_publish.reused': reused, 'hls_publish.converted': converted,
+                }})
                 if not progress.matched_count:
                     return
-                build_segments(self.client, (url, is_video, duration), uuid4().hex)
-                progress = mirror_collection.update_one(
-                    progress_filter, {'$set': {'hls_publish.completed': index}}
-                )
-                if not progress.matched_count:
-                    return
+            snapshot = {**timeline, 'media': media, 'revision': job['id']}
+            previous = mirror_collection.find_one(progress_filter, {'hls_timeline': 1})
+            if previous is None:
+                return
+            active = current_playlist(self.conductor, snapshot)
+            previous_active = current_playlist(self.conductor, previous.get('hls_timeline'))
             updated_job = {
                 'id': job['id'], 'state': 'ready', 'completed': len(media),
-                'total': len(media), 'skipped': len(missing),
+                'total': len(media), 'skipped': len(missing), 'reused': reused,
+                'converted': converted, 'active_count': len(active),
+                'changes_active_playlist': active != previous_active,
             }
             mirror_collection.update_one(progress_filter, {'$set': {
-                'hls_timeline': {**timeline, 'media': media},
+                'hls_timeline': snapshot,
                 'hls_publish': updated_job,
             }})
         except Exception as error:
@@ -262,6 +287,7 @@ class Channel:
             if not migrated.matched_count:
                 timeline = None
         self.bootstrapped = True
+        self.desired_revision = (timeline or {}).get('revision')
         self.inputs = current_playlist(self.conductor, timeline) if self.eligible else ()
 
     def inspect_update(self, job):
@@ -282,6 +308,7 @@ class Channel:
         mirror_collection.update_one({'_id': self.mirror_id}, {'$set': {'live_hls': {
             'state': state, 'available': available, 'updated': now, 'url': self.url,
             'manifest_issued': self.issued, 'generation': self.generation,
+            'revision': self.published_revision,
         }}})
         self.last_status = now
 
@@ -329,6 +356,7 @@ class Channel:
 
         inputs = self.inputs
         if not inputs:
+            self.published_revision = self.desired_revision
             if self.window:
                 self.client.delete_object(Bucket=BUCKET, Key=manifest_key(self.mirror_id, self.generation))
             self.reset_window()
@@ -349,7 +377,14 @@ class Channel:
                 prepared = self.future.result()
                 if self.pending_inputs == inputs:
                     self.segments, self.clip_positions = prepared
+                    self.clips_by_position = {position: cid for cid, position in self.clip_positions.items()}
                     self.position = 0
+                    if self.serving_revision != self.desired_revision and self.last_content_id in self.clip_positions:
+                        previous_position = self.clip_positions[self.last_content_id]
+                        self.position = next(
+                            (position for position in self.clips_by_position if position > previous_position), 0
+                        )
+                    self.serving_revision = self.desired_revision
                     self.active_inputs = inputs
                     self.failed_inputs = None
             except Exception:
@@ -357,6 +392,11 @@ class Channel:
                 self.failed_inputs = self.pending_inputs
                 self.retry_at = now + 60
             self.future = None
+
+        if self.active_inputs == inputs and self.serving_revision != self.desired_revision:
+            # An update for a later timeslot can leave the current feed unchanged.
+            self.serving_revision = self.desired_revision
+            self.published_revision = self.desired_revision
 
         seek = mirror.get('live_hls_seek') or {}
         if self.segments and seek.get('timestamp', 0) > self.last_seek:
@@ -369,6 +409,8 @@ class Channel:
         paused = mirror.get('playback_state') == 'paused'
         if self.segments and (not paused or buffered < 9) and now >= self.next_at:
             duration, key, boundary = self.segments[self.position]
+            self.last_content_id = self.clips_by_position.get(self.position, self.last_content_id)
+            self.published_revision = self.serving_revision
             start = self.next_at if 0 <= now - self.next_at < 1 else now
             self.window.append((duration, key, boundary, start, signed_url(key, 3600), now))
             self.position = (self.position + 1) % len(self.segments)

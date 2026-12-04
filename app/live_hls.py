@@ -44,12 +44,34 @@ def timeline_snapshot(mirror):
 
 def screen_update_status(mirror):
     job = mirror.get('hls_publish') or {}
+    live = mirror.get('live_hls') or {}
+    delivery = None
+    if job.get('state') == 'ready' and (mirror.get('hls_timeline') or {}).get('revision') == job.get('id'):
+        if mirror.get('is_active') is False or str(mirror.get('status', '')).lower() in ('inactive', 'disabled'):
+            delivery = 'inactive'
+        elif job.get('active_count') == 0:
+            delivery = 'empty'
+        elif job.get('changes_active_playlist') is False:
+            delivery = 'unchanged'
+        elif mirror.get('playback_state') == 'paused':
+            delivery = 'paused'
+        elif time.time() - live.get('updated', 0) >= 20:
+            delivery = 'waiting'
+        elif live.get('revision') == job['id'] and live.get('state') == 'ready':
+            delivery = 'live'
+        elif live.get('state') == 'error':
+            delivery = 'error'
+        else:
+            delivery = 'switching'
     return {
         'id': job.get('id'),
         'state': job.get('state', 'idle'),
         'completed': job.get('completed', 0),
         'total': job.get('total'),
         'skipped': job.get('skipped', 0),
+        'reused': job.get('reused', 0),
+        'converted': job.get('converted', 0),
+        'delivery': delivery,
         'error': job.get('error'),
         'currentItemId': job.get('current_item_id'),
         'failedItemId': job.get('failed_item_id'),
