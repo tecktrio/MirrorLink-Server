@@ -46,6 +46,27 @@ def object_url(key):
     return f"https://{domain}/{urllib.parse.quote(key)}"
 
 
+def content_preview_url(url):
+    if not isinstance(url, str) or not AWS_STORAGE_BUCKET_NAME:
+        return None
+    parsed = urllib.parse.urlsplit(url)
+    bucket = AWS_STORAGE_BUCKET_NAME
+    domains = {
+        f'{bucket}.s3.amazonaws.com',
+        f'{bucket}.s3.{AWS_S3_REGION_NAME}.amazonaws.com',
+        AWS_S3_CUSTOM_DOMAIN,
+    }
+    key = urllib.parse.unquote(parsed.path.lstrip('/'))
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.hostname not in domains or not key.startswith('contents/'):
+        return None
+    client = get_s3_client()
+    if client is None:
+        return None
+    return client.generate_presigned_url(
+        'get_object', Params={'Bucket': bucket, 'Key': key}, ExpiresIn=3600,
+    )
+
+
 def upload_file_to_s3(file_path, object_name=None, content_type=None):
     """
     Upload a local file to AWS S3 bucket and return its public URL.

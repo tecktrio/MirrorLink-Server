@@ -31,7 +31,7 @@ from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_a
 from .screen_pairing import claim_pairing, pairing_status, start_pairing
 from .qr_folders import PRIVATE_SERVICES, manage_folders, public_folder
 from .billing import PLAN, administrator_ids, count_administrator_mirrors, count_administrator_sites, get_user_plan_limits, get_user_plan
-from s3_config import upload_file_to_s3, delete_file_from_s3
+from s3_config import upload_file_to_s3, delete_file_from_s3, content_preview_url
 
 MENU_ARTWORK_VERSION = 2
 
@@ -148,8 +148,13 @@ def screen_library_contents(mirror, owner_id):
     slot_contents = [cid for slot in mirror.get('timeslots') or [] if isinstance(slot, dict)
                      for cid in (slot.get('contents') or [])]
     refs = dict.fromkeys(str(cid) for cid in [*stored, *scheduled, *slot_contents])
-    return [serialize_doc(item) for cid in refs if ObjectId.is_valid(cid)
+    return [serialize_doc(with_content_preview(item)) for cid in refs if ObjectId.is_valid(cid)
             if (item := find_playlist_content(ObjectId(cid), owner_id, owned_only=True))]
+
+
+def with_content_preview(item):
+    preview = content_preview_url(item.get('content_url'))
+    return {**item, 'preview_url': preview} if preview else item
 
 
 def format_mirror_doc(mirror_doc):
@@ -1582,7 +1587,7 @@ class Administrator(APIView):
                         c['site_id'] = str(c['site_id'])
                     if 'mirror_id' in c and c['mirror_id']:
                         c['mirror_id'] = str(c['mirror_id'])
-                    MyContent_list.append(c)
+                    MyContent_list.append(with_content_preview(c))
                 menu_query = {'administrator_id': {'$in': administrator_ids(administrator_id)}}
                 for menu in menus_collection.find(menu_query, MENU_ARTWORK_FIELDS):
                     entry = menu_as_content(menu)
@@ -1654,7 +1659,7 @@ class Administrator(APIView):
                             c = dict(content_doc)
                             c['is_active'] = str(cid) not in disabled_set
                             c['duration'] = int(content_durations.get(str(cid), photo_duration))
-                            contents.append(c)
+                            contents.append(with_content_preview(c))
                     except Exception:
                         pass
             return Response(serialize_doc({
