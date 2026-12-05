@@ -1,6 +1,14 @@
-"""Shared state for the direct-to-S3 live streams."""
+"""Shared state and delivery URLs for live HLS streams."""
+import os
 import time
 from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+from botocore.signers import CloudFrontSigner
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from s3_config import AWS_STORAGE_BUCKET_NAME, get_s3_client
 
@@ -12,6 +20,41 @@ def manifest_key(mirror_id, generation):
 def signed_url(key, lifetime):
     return get_s3_client().generate_presigned_url(
         'get_object', Params={'Bucket': AWS_STORAGE_BUCKET_NAME, 'Key': key}, ExpiresIn=lifetime
+    )
+
+
+@lru_cache(maxsize=1)
+def segment_delivery():
+    endpoint = os.getenv('MIRRORLINK_HLS_CDN_URL', '').strip().rstrip('/')
+    if not endpoint:
+        return '', None, frozenset()
+
+    url = urlsplit(endpoint)
+    if url.scheme != 'https' or not url.hostname or url.netloc != url.hostname or url.path or url.query or url.fragment:
+        raise ValueError('MIRRORLINK_HLS_CDN_URL must be an HTTPS hostname.')
+    key_id = os.getenv('MIRRORLINK_HLS_CDN_KEY_ID', '').strip()
+    key_file = os.getenv('MIRRORLINK_HLS_CDN_KEY_FILE', '').strip()
+    screens = frozenset(os.getenv('MIRRORLINK_HLS_CDN_SCREENS', '').split())
+    if not key_id or not key_file or not screens:
+        raise ValueError('CloudFront segment delivery requires a public key ID, private key file, and pilot screen IDs.')
+
+    private_key = serialization.load_pem_private_key(Path(key_file).read_bytes(), password=None)
+    if not isinstance(private_key, rsa.RSAPrivateKey) or private_key.key_size != 2048:
+        raise ValueError('CloudFront segment delivery requires a 2048-bit RSA key.')
+
+    def sign(message):
+        return private_key.sign(message, padding.PKCS1v15(), hashes.SHA1())
+
+    return endpoint, CloudFrontSigner(key_id, sign), screens
+
+
+def segment_url(key, lifetime, mirror_id):
+    endpoint, signer, screens = segment_delivery()
+    if str(mirror_id) not in screens:
+        return signed_url(key, lifetime)
+    return signer.generate_presigned_url(
+        f"{endpoint}/{quote(key)}",
+        date_less_than=datetime.fromtimestamp(time.time() + lifetime, timezone.utc),
     )
 
 

@@ -21,7 +21,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.views import get_owner_by_admin_id, plan_is_active
 from app.conductor import MirrorConductor
-from app.live_hls import manifest_key, program_date, signed_url, timeline_snapshot
+from app.live_hls import manifest_key, program_date, segment_delivery, segment_url, signed_url, timeline_snapshot
 from app.models import mirror_collection
 from s3_config import (
     AWS_S3_CUSTOM_DOMAIN, AWS_S3_REGION_NAME, AWS_STORAGE_BUCKET_NAME, BASE_DIR,
@@ -576,7 +576,7 @@ class Channel:
             self.generation = uuid4().hex
             self.window = deque(
                 (duration, keys, boundary, starts,
-                 {quality: signed_url(key, 3600) for quality, key in keys.items()}, now)
+                 {quality: segment_url(key, 3600, self.mirror_id) for quality, key in keys.items()}, now)
                 for duration, keys, boundary, starts, _, _ in self.window
             )
             self.issued = 0
@@ -629,7 +629,7 @@ class Channel:
             duration, keys, boundary = self.segments[self.position]
             self.last_content_id = self.clips_by_position.get(self.position, self.last_content_id)
             self.published_revision = self.serving_revision
-            urls = {quality: signed_url(key, 3600) for quality, key in keys.items()}
+            urls = {quality: segment_url(key, 3600, self.mirror_id) for quality, key in keys.items()}
             self.window.append((duration, keys, boundary, self.next_at, urls, now))
             self.position = (self.position + 1) % len(self.segments)
             self.next_at += duration
@@ -663,6 +663,12 @@ class Command(BaseCommand):
         scope = os.getenv('MIRRORLINK_HLS_SCREENS', '').split()
         if not all(ObjectId.is_valid(value) for value in scope):
             raise CommandError('MIRRORLINK_HLS_SCREENS must contain space-separated screen IDs.')
+        try:
+            _, _, cdn_screens = segment_delivery()
+        except (OSError, ValueError, TypeError) as exc:
+            raise CommandError(f'Invalid CloudFront segment delivery configuration: {exc}') from exc
+        if not all(ObjectId.is_valid(value) for value in cdn_screens):
+            raise CommandError('MIRRORLINK_HLS_CDN_SCREENS must contain space-separated screen IDs.')
         client = get_s3_client()
         if not BUCKET or not client or not all(shutil.which(tool) for tool in ('ffmpeg', 'ffprobe')):
             raise CommandError('Configured S3 storage, FFmpeg with libx264, and FFprobe are required.')

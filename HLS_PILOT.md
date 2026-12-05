@@ -16,6 +16,22 @@ Published updates prepare aligned 360p, 540p, and 720p H.264/AAC renditions. Exi
 
 The worker stores reusable media in `hls/assets/` and a manifest in `hls/channels/<screen-id>/<generation>.m3u8`. A lifecycle rule can expire abandoned channel objects after a day. Keep prepared assets and their cache indexes outside that rule.
 
+## CloudFront segment delivery pilot
+
+1. Create a CloudFront standard distribution with the existing S3 bucket's regional REST endpoint as the origin. Configure Origin Access Control to always sign origin requests and grant `s3:GetObject` only for `hls/assets/*`, scoped to the distribution ARN. Merge that grant into the existing bucket policy and retain S3 Block Public Access.
+2. Create a 2048-bit RSA signing key pair, upload the public key to CloudFront, and put it in a trusted key group. Store the PEM private key on the worker host in a file readable only by its service account.
+3. Require the trusted key group on the distribution behaviors, including the default behavior. For `hls/assets/*`, enable GET and HEAD over HTTPS and use a cache policy such as `CachingOptimized`. Add the managed `SimpleCORS` response headers policy for cross-origin viewer requests. The S3 bucket policy limits this distribution to the HLS asset prefix. Live playlists still use their signed S3 URLs.
+4. Set the following in the HLS worker's environment and restart the worker after the distribution is deployed:
+
+   ```dotenv
+   MIRRORLINK_HLS_CDN_URL=https://your-distribution.cloudfront.net
+   MIRRORLINK_HLS_CDN_KEY_ID=your-cloudfront-public-key-id
+   MIRRORLINK_HLS_CDN_KEY_FILE=/secure/path/to/cloudfront-private-key.pem
+   MIRRORLINK_HLS_CDN_SCREENS=your-pilot-screen-id
+   ```
+
+5. Verify playback on the pilot screen. In the browser Network tab, confirm `.m3u8` requests still go to S3 and `.ts` requests go to CloudFront. Check that an unsigned CloudFront segment request returns 403 and that another screen still gets its segments from S3. To roll back, remove `MIRRORLINK_HLS_CDN_URL`, restart the worker, and reload the pilot viewer.
+
 ## Resumable media uploads
 
 The media upload page sends original files up to 5,000 MiB directly to S3 in 16 MiB parts. Django authenticates each control request, signs the individual parts, and creates the library record once S3 has assembled the object. Nginx and Django handle only the small control requests for this flow. **Update Screen** still prepares HLS after publication is requested.
