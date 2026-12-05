@@ -75,6 +75,9 @@ def screen_update_status(mirror):
         'delivery': delivery,
         'error': job.get('error'),
         'currentItemId': job.get('current_item_id'),
+        'percent': job.get('percent'),
+        'stage': job.get('stage'),
+        'quality': job.get('quality'),
         'failedItemId': job.get('failed_item_id'),
     }
 

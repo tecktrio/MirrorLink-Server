@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import signal
@@ -9,7 +10,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
@@ -57,7 +58,37 @@ def download_source(client, url, destination):
     raise ValueError('Media source is outside configured MirrorLink storage')
 
 
-def build_segments(client, item, revision, quality, source_file, on_convert=None):
+def encode_with_progress(command, progress_path, duration, report):
+    if report is None or not duration:
+        subprocess.run(command, check=True, capture_output=True, timeout=7200)
+        return
+    command = [command[0], '-progress', str(progress_path), *command[1:]]
+    deadline = time.monotonic() + 7200
+    with progress_path.open('w+') as progress, TemporaryFile() as errors:
+        with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors) as process:
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, 7200)
+                    try:
+                        result = process.wait(timeout=min(1, remaining))
+                    except subprocess.TimeoutExpired:
+                        for line in progress:
+                            name, _, value = line.strip().partition('=')
+                            if name == 'out_time_us' and value.lstrip('-').isdigit():
+                                report('encoding', min(.9, max(0, int(value) / 1_000_000 / duration * .9)))
+                        continue
+                    if result:
+                        errors.seek(0)
+                        raise subprocess.CalledProcessError(result, command, stderr=errors.read())
+                    return
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+
+def build_segments(client, item, revision, quality, source_file, on_convert=None, report=None):
     _, is_video, duration = item
     signature = json.dumps([item, 3] if quality == DEFAULT_QUALITY else [item, 3, quality]).encode()
     width, height, bitrate, peak = QUALITIES[quality]
@@ -76,12 +107,25 @@ def build_segments(client, item, revision, quality, source_file, on_convert=None
         root = Path(directory)
         source = source_file()
         options = ['-format_whitelist', MEDIA_FORMATS, '-i', str(source)]
-        audio = subprocess.run([
-            'ffprobe', '-v', 'error', '-protocol_whitelist', 'file,pipe',
-            '-format_whitelist', MEDIA_FORMATS,
-            '-select_streams', 'a:0', '-show_entries', 'stream=index',
-            '-of', 'csv=p=0', str(source),
-        ], check=True, capture_output=True, timeout=60).stdout.strip() if is_video else b''
+        encode_duration = duration
+        audio = False
+        if is_video:
+            probe = json.loads(subprocess.run([
+                'ffprobe', '-v', 'error', '-protocol_whitelist', 'file,pipe',
+                '-format_whitelist', MEDIA_FORMATS, '-show_entries',
+                'stream=codec_type,duration:format=duration', '-of', 'json', str(source),
+            ], check=True, capture_output=True, timeout=60).stdout)
+            streams = probe.get('streams', [])
+            audio = any(stream.get('codec_type') == 'audio' for stream in streams)
+            video = next((stream for stream in streams if stream.get('codec_type') == 'video'), {})
+            for value in (video.get('duration'), probe.get('format', {}).get('duration')):
+                try:
+                    seconds = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(seconds) and seconds > 0:
+                    encode_duration = min(duration, seconds) if duration else seconds
+                    break
         if not audio:
             options += ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']
         still_frame = '' if is_video else f'tpad=stop_mode=clone:stop_duration={duration},'
@@ -101,22 +145,28 @@ def build_segments(client, item, revision, quality, source_file, on_convert=None
             '-f', 'hls', '-hls_time', '2', '-hls_list_size', '0',
             '-hls_segment_filename', str(root / 'part-%06d.ts'), str(root / 'index.m3u8'),
         ]
-        subprocess.run(command, check=True, capture_output=True, timeout=7200)
+        encode_with_progress(command, root / 'ffmpeg.progress', encode_duration, report)
+        lines = (root / 'index.m3u8').read_text().splitlines()
+        total_parts = sum(line.startswith('part-') for line in lines)
         segments = []
-        for line in (root / 'index.m3u8').read_text().splitlines():
+        if report:
+            report('saving', .9)
+        for line in lines:
             if line.startswith('#EXTINF:'):
                 seconds = float(line.removeprefix('#EXTINF:').rstrip(','))
             elif line.startswith('part-'):
                 key = f'{prefix}/{revision}/{line}'
                 client.upload_file(str(root / line), BUCKET, key, ExtraArgs={'ContentType': 'video/mp2t'})
                 segments.append((seconds, key, not segments))
+                if report:
+                    report('saving', .9 + .1 * len(segments) / total_parts)
         if not segments:
             raise ValueError('Media produced no playable segments')
         client.put_object(Bucket=BUCKET, Key=index_key, Body=json.dumps(segments), ContentType='application/json')
         return segments, False
 
 
-def build_renditions(client, item, adaptive, on_convert=None):
+def build_renditions(client, item, adaptive, on_convert=None, report=None):
     with TemporaryDirectory() as directory:
         source = Path(directory) / f"source{Path(urlsplit(item[0]).path).suffix}"
 
@@ -128,11 +178,23 @@ def build_renditions(client, item, adaptive, on_convert=None):
         tracks = {}
         reused = True
         qualities = QUALITIES if adaptive else (DEFAULT_QUALITY,)
-        for quality in qualities:
+        for index, quality in enumerate(qualities):
+            def report_rendition(stage, fraction):
+                report(stage, quality, (index + fraction) / len(qualities))
+
+            def start_rendition():
+                if on_convert:
+                    on_convert()
+                if report:
+                    report_rendition('encoding', 0)
+
             tracks[quality], cached = build_segments(
-                client, item, uuid4().hex, quality, source_file, on_convert,
+                client, item, uuid4().hex, quality, source_file,
+                start_rendition if on_convert or report else None, report_rendition if report else None,
             )
             reused = reused and cached
+            if report:
+                report_rendition('checking', 1)
         base = tracks[DEFAULT_QUALITY]
         boundaries = [(duration, boundary) for duration, _, boundary in base]
         if any([(duration, boundary) for duration, _, boundary in track] != boundaries
@@ -248,7 +310,8 @@ class Channel:
             {**job_filter, 'hls_publish.state': {'$in': ['queued', 'preparing']}},
             {'$set': {'hls_publish.state': 'preparing', 'hls_publish.attempt': attempt,
                       'hls_publish.completed': 0, 'hls_publish.total': None, 'hls_publish.skipped': 0,
-                      'hls_publish.skipped_items': [],
+                      'hls_publish.skipped_items': [], 'hls_publish.percent': 0,
+                      'hls_publish.stage': None, 'hls_publish.quality': None,
                       'hls_publish.reused': 0, 'hls_publish.converted': 0}},
         )
         if not claimed.matched_count:
@@ -282,8 +345,22 @@ class Channel:
                         progress_filter, {'$set': {'hls_publish.current_item_id': content_id}}
                     )
 
+                last_report = None
+
+                def report_conversion(stage, quality, fraction):
+                    nonlocal last_report
+                    percent = min(99, int((index - 1 + fraction) * 100 / len(media)))
+                    update = (stage, quality, percent)
+                    if update == last_report:
+                        return
+                    mirror_collection.update_one(progress_filter, {'$set': {
+                        'hls_publish.percent': percent, 'hls_publish.stage': stage,
+                        'hls_publish.quality': quality,
+                    }})
+                    last_report = update
+
                 _, reused_segments = build_renditions(
-                    self.client, (url, is_video, duration), True, on_convert=show_conversion
+                    self.client, (url, is_video, duration), True, on_convert=show_conversion, report=report_conversion
                 )
                 reused += int(reused_segments)
                 converted += int(not reused_segments)
@@ -303,6 +380,7 @@ class Channel:
             updated_job = {
                 'id': job['id'], 'state': 'ready', 'completed': len(media),
                 'total': len(media), 'skipped': len(missing), 'skipped_items': skipped_items, 'reused': reused,
+                'percent': 100,
                 'converted': converted, 'active_count': len(active),
                 'changes_active_playlist': active != previous_active or not previous_timeline.get('adaptive'),
             }
