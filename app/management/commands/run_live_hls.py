@@ -667,8 +667,8 @@ class Command(BaseCommand):
             _, _, cdn_screens = segment_delivery()
         except (OSError, ValueError, TypeError) as exc:
             raise CommandError(f'Invalid CloudFront segment delivery configuration: {exc}') from exc
-        if not all(ObjectId.is_valid(value) for value in cdn_screens):
-            raise CommandError('MIRRORLINK_HLS_CDN_SCREENS must contain space-separated screen IDs.')
+        if cdn_screens != {'*'} and not all(ObjectId.is_valid(value) for value in cdn_screens):
+            raise CommandError('MIRRORLINK_HLS_CDN_SCREENS must be * or contain space-separated screen IDs.')
         client = get_s3_client()
         if not BUCKET or not client or not all(shutil.which(tool) for tool in ('ffmpeg', 'ffprobe')):
             raise CommandError('Configured S3 storage, FFmpeg with libx264, and FFprobe are required.')

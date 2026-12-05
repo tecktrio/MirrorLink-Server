@@ -36,7 +36,7 @@ def segment_delivery():
     key_file = os.getenv('MIRRORLINK_HLS_CDN_KEY_FILE', '').strip()
     screens = frozenset(os.getenv('MIRRORLINK_HLS_CDN_SCREENS', '').split())
     if not key_id or not key_file or not screens:
-        raise ValueError('CloudFront segment delivery requires a public key ID, private key file, and pilot screen IDs.')
+        raise ValueError('CloudFront segment delivery requires a public key ID, private key file, and screen IDs or *.')
 
     private_key = serialization.load_pem_private_key(Path(key_file).read_bytes(), password=None)
     if not isinstance(private_key, rsa.RSAPrivateKey) or private_key.key_size != 2048:
@@ -50,7 +50,7 @@ def segment_delivery():
 
 def segment_url(key, lifetime, mirror_id):
     endpoint, signer, screens = segment_delivery()
-    if str(mirror_id) not in screens:
+    if '*' not in screens and str(mirror_id) not in screens:
         return signed_url(key, lifetime)
     return signer.generate_presigned_url(
         f"{endpoint}/{quote(key)}",

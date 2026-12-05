@@ -32,6 +32,8 @@ The worker stores reusable media in `hls/assets/` and a manifest in `hls/channel
 
 5. Verify playback on the pilot screen. In the browser Network tab, confirm `.m3u8` requests still go to S3 and `.ts` requests go to CloudFront. Check that an unsigned CloudFront segment request returns 403 and that another screen still gets its segments from S3. To roll back, remove `MIRRORLINK_HLS_CDN_URL`, restart the worker, and reload the pilot viewer.
 
+To enable CloudFront for every screen processed by the worker, set `MIRRORLINK_HLS_CDN_SCREENS=*` in the worker environment and restart it. Leave `MIRRORLINK_HLS_SCREENS` unset if the worker should discover every registered screen.
+
 ## Resumable media uploads
 
 The media upload page sends original files up to 5,000 MiB directly to S3 in 16 MiB parts. Django authenticates each control request, signs the individual parts, and creates the library record once S3 has assembled the object. Nginx and Django handle only the small control requests for this flow. **Update Screen** still prepares HLS after publication is requested.
