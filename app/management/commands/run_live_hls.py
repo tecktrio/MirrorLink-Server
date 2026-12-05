@@ -7,7 +7,7 @@ import signal
 import subprocess
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -30,6 +30,12 @@ from s3_config import (
 logger = logging.getLogger(__name__)
 BUCKET = AWS_STORAGE_BUCKET_NAME
 TARGET_DURATION = 3
+MAX_CATCH_UP_SEGMENTS = 128
+PLAYLIST_WINDOW_SECONDS = 24
+DEFAULT_QUALITY = '540p'
+# Width, height, average video bitrate, peak video bitrate, in kilobits.
+QUALITIES = {'360p': (640, 360, 450, 650), '540p': (960, 540, 1200, 1500),
+             '720p': (1280, 720, 2400, 3000)}
 MEDIA_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,ogg,avi,image2,jpeg_pipe,png_pipe,webp_pipe,gif,bmp_pipe"
 
 
@@ -51,9 +57,10 @@ def download_source(client, url, destination):
     raise ValueError('Media source is outside configured MirrorLink storage')
 
 
-def build_segments(client, item, revision, on_convert=None):
-    url, is_video, duration = item
-    signature = json.dumps([item, 3]).encode()
+def build_segments(client, item, revision, quality, source_file, on_convert=None):
+    _, is_video, duration = item
+    signature = json.dumps([item, 3] if quality == DEFAULT_QUALITY else [item, 3, quality]).encode()
+    width, height, bitrate, peak = QUALITIES[quality]
     prefix = f'hls/assets/{hashlib.sha256(signature).hexdigest()}'
     index_key = f'{prefix}/segments.json'
     try:
@@ -67,9 +74,7 @@ def build_segments(client, item, revision, on_convert=None):
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        suffix = Path(urlsplit(url).path).suffix
-        source = root / f'source{suffix}'
-        download_source(client, url, source)
+        source = source_file()
         options = ['-format_whitelist', MEDIA_FORMATS, '-i', str(source)]
         audio = subprocess.run([
             'ffprobe', '-v', 'error', '-protocol_whitelist', 'file,pipe',
@@ -84,11 +89,11 @@ def build_segments(client, item, revision, on_convert=None):
             'ffmpeg', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe',
             *options, '-map', '0:v:0', '-map', '0:a:0' if audio else '1:a:0',
             '-af', 'apad', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '96k', '-shortest',
-            '-vf', 'scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2,'
-                   f'pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1,{still_frame}fps=25',
+            '-vf', f'scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,'
+                   f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,{still_frame}fps=25',
             '-c:v', 'libx264', '-preset', 'fast', '-profile:v', 'main',
-            '-pix_fmt', 'yuv420p', '-b:v', '1200k', '-maxrate', '1500k',
-            '-bufsize', '3000k', '-g', '50', '-keyint_min', '50', '-sc_threshold', '0',
+            '-pix_fmt', 'yuv420p', '-b:v', f'{bitrate}k', '-maxrate', f'{peak}k',
+            '-bufsize', f'{2 * peak}k', '-g', '50', '-keyint_min', '50', '-sc_threshold', '0',
         ]
         if duration is not None:
             command += ['-t', str(duration)]
@@ -109,6 +114,35 @@ def build_segments(client, item, revision, on_convert=None):
             raise ValueError('Media produced no playable segments')
         client.put_object(Bucket=BUCKET, Key=index_key, Body=json.dumps(segments), ContentType='application/json')
         return segments, False
+
+
+def build_renditions(client, item, adaptive, on_convert=None):
+    with TemporaryDirectory() as directory:
+        source = Path(directory) / f"source{Path(urlsplit(item[0]).path).suffix}"
+
+        def source_file():
+            if not source.exists():
+                download_source(client, item[0], source)
+            return source
+
+        tracks = {}
+        reused = True
+        qualities = QUALITIES if adaptive else (DEFAULT_QUALITY,)
+        for quality in qualities:
+            tracks[quality], cached = build_segments(
+                client, item, uuid4().hex, quality, source_file, on_convert,
+            )
+            reused = reused and cached
+        base = tracks[DEFAULT_QUALITY]
+        boundaries = [(duration, boundary) for duration, _, boundary in base]
+        if any([(duration, boundary) for duration, _, boundary in track] != boundaries
+               for track in tracks.values()):
+            raise ValueError('Quality levels have different segment boundaries')
+
+        return [
+            (duration, {quality: track[index][1] for quality, track in tracks.items()}, boundary)
+            for index, (duration, _, boundary) in enumerate(base)
+        ], reused
 
 
 def playlist_inputs(conductor, mirror, content_ids=None):
@@ -162,12 +196,13 @@ def missing_item_details(timeline, missing):
 
 
 class Channel:
-    def __init__(self, mirror_id, client, pool, publish_pool):
+    def __init__(self, mirror_id, client, pool, publish_pool, manifest_pool=None):
         self.mirror_id = mirror_id
         self.client = client
         self.conductor = MirrorConductor(mirror_id)
         self.pool = pool
         self.publish_pool = publish_pool
+        self.manifest_pool = manifest_pool
         self.generation = uuid4().hex
         self.active_inputs = self.pending_inputs = self.failed_inputs = None
         self.future = None
@@ -175,6 +210,8 @@ class Channel:
         self.window = deque()
         self.position = self.sequence = self.discontinuities = 0
         self.next_at = 0
+        self.was_paused = False
+        self.adaptive_available = False
         self.refresh_at = 0
         self.url = None
         self.issued = 0
@@ -198,9 +235,9 @@ class Channel:
     def prepare(self, inputs):
         segments = []
         positions = {}
-        for content_id, url, is_video, duration in inputs:
+        for content_id, url, is_video, duration, adaptive in inputs:
             positions.setdefault(content_id, len(segments))
-            prepared, _ = build_segments(self.client, (url, is_video, duration), uuid4().hex)
+            prepared, _ = build_renditions(self.client, (url, is_video, duration), adaptive)
             segments.extend(prepared)
         return segments, positions
 
@@ -245,8 +282,8 @@ class Channel:
                         progress_filter, {'$set': {'hls_publish.current_item_id': content_id}}
                     )
 
-                _, reused_segments = build_segments(
-                    self.client, (url, is_video, duration), uuid4().hex, on_convert=show_conversion
+                _, reused_segments = build_renditions(
+                    self.client, (url, is_video, duration), True, on_convert=show_conversion
                 )
                 reused += int(reused_segments)
                 converted += int(not reused_segments)
@@ -256,17 +293,18 @@ class Channel:
                 }})
                 if not progress.matched_count:
                     return
-            snapshot = {**timeline, 'media': media, 'revision': job['id']}
+            snapshot = {**timeline, 'media': media, 'revision': job['id'], 'adaptive': True}
             previous = mirror_collection.find_one(progress_filter, {'hls_timeline': 1})
             if previous is None:
                 return
             active = current_playlist(self.conductor, snapshot)
-            previous_active = current_playlist(self.conductor, previous.get('hls_timeline'))
+            previous_timeline = previous.get('hls_timeline') or {}
+            previous_active = current_playlist(self.conductor, previous_timeline)
             updated_job = {
                 'id': job['id'], 'state': 'ready', 'completed': len(media),
                 'total': len(media), 'skipped': len(missing), 'skipped_items': skipped_items, 'reused': reused,
                 'converted': converted, 'active_count': len(active),
-                'changes_active_playlist': active != previous_active,
+                'changes_active_playlist': active != previous_active or not previous_timeline.get('adaptive'),
             }
             mirror_collection.update_one(progress_filter, {'$set': {
                 'hls_timeline': snapshot,
@@ -304,7 +342,11 @@ class Channel:
                 timeline = None
         self.bootstrapped = True
         self.desired_revision = (timeline or {}).get('revision')
-        self.inputs = current_playlist(self.conductor, timeline) if self.eligible else ()
+        adaptive = bool((timeline or {}).get('adaptive'))
+        self.inputs = (
+            tuple((*item, adaptive) for item in current_playlist(self.conductor, timeline))
+            if self.eligible else ()
+        )
 
     def inspect_update(self, job):
         if self.publish_future is not None and self.publish_future.done():
@@ -328,22 +370,68 @@ class Channel:
         }}})
         self.last_status = now
 
-    def write_manifest(self):
+    def media_key(self, quality):
+        if quality == DEFAULT_QUALITY:
+            return manifest_key(self.mirror_id, self.generation)
+        return manifest_key(self.mirror_id, f'{self.generation}-{quality}')
+
+    def master_key(self):
+        return manifest_key(self.mirror_id, f'{self.generation}-master')
+
+    def put_playlist(self, key, lines):
+        self.client.put_object(
+            Bucket=BUCKET, Key=key, Body=('\n'.join(lines) + '\n').encode(),
+            ContentType='application/vnd.apple.mpegurl', CacheControl='no-store',
+        )
+
+    def write_media_playlist(self, quality):
         lines = [
             '#EXTM3U', '#EXT-X-VERSION:3', f'#EXT-X-TARGETDURATION:{TARGET_DURATION}',
             f'#EXT-X-MEDIA-SEQUENCE:{self.sequence}',
             f'#EXT-X-DISCONTINUITY-SEQUENCE:{self.discontinuities}',
             '#EXT-X-INDEPENDENT-SEGMENTS',
         ]
-        for duration, _, boundary, starts, url, _ in self.window:
+        for duration, _, boundary, starts, urls, _ in self.window:
             if boundary:
                 lines.append('#EXT-X-DISCONTINUITY')
             lines.extend([f'#EXT-X-PROGRAM-DATE-TIME:{program_date(starts)}',
-                          f'#EXTINF:{duration:.6f},', url])
-        self.client.put_object(
-            Bucket=BUCKET, Key=manifest_key(self.mirror_id, self.generation), Body=('\n'.join(lines) + '\n').encode(),
-            ContentType='application/vnd.apple.mpegurl', CacheControl='no-store',
-        )
+                          f'#EXTINF:{duration:.6f},', urls[quality]])
+        self.put_playlist(self.media_key(quality), lines)
+
+    def write_manifest(self):
+        adaptive = all(len(entry[1]) == len(QUALITIES) for entry in self.window)
+        qualities = QUALITIES if adaptive else (DEFAULT_QUALITY,)
+        if self.manifest_pool and adaptive:
+            writes = [self.manifest_pool.submit(self.write_media_playlist, quality) for quality in qualities]
+            wait(writes)
+            for write in writes:
+                write.result()
+        else:
+            for quality in qualities:
+                self.write_media_playlist(quality)
+        if adaptive != self.adaptive_available:
+            self.issued = 0
+        self.adaptive_available = adaptive
+
+    def issue_playlist_url(self, now):
+        key = self.media_key(DEFAULT_QUALITY)
+        if self.adaptive_available:
+            lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-INDEPENDENT-SEGMENTS']
+            for quality, (width, height, bitrate, peak) in QUALITIES.items():
+                lines.extend([
+                    f'#EXT-X-STREAM-INF:BANDWIDTH={(peak + 200) * 1000},'
+                    f'AVERAGE-BANDWIDTH={(bitrate + 120) * 1000},RESOLUTION={width}x{height},FRAME-RATE=25.000',
+                    signed_url(self.media_key(quality), 3600),
+                ])
+            key = self.master_key()
+            self.put_playlist(key, lines)
+        self.url = signed_url(key, 3600)
+        self.issued = now
+
+    def delete_manifests(self):
+        self.client.delete_objects(Bucket=BUCKET, Delete={'Objects': [
+            {'Key': self.media_key(quality)} for quality in QUALITIES
+        ] + [{'Key': self.master_key()}]})
 
     def reset_window(self):
         if self.window:
@@ -351,6 +439,7 @@ class Channel:
             self.sequence = self.discontinuities = 0
             self.window.clear()
             self.issued = 0
+            self.adaptive_available = False
 
     def tick(self, mirror):
         now = time.time()
@@ -360,7 +449,7 @@ class Channel:
             self.next_inspection = now + 2
         if not self.eligible:
             if self.window:
-                self.client.delete_object(Bucket=BUCKET, Key=manifest_key(self.mirror_id, self.generation))
+                self.delete_manifests()
             self.reset_window()
             self.segments = []
             self.active_inputs = None
@@ -374,7 +463,7 @@ class Channel:
         if not inputs:
             self.published_revision = self.desired_revision
             if self.window:
-                self.client.delete_object(Bucket=BUCKET, Key=manifest_key(self.mirror_id, self.generation))
+                self.delete_manifests()
             self.reset_window()
             self.segments = []
             self.active_inputs = None
@@ -387,6 +476,45 @@ class Channel:
         if self.future is None and inputs != self.active_inputs and (inputs != self.failed_inputs or now >= self.retry_at):
             self.pending_inputs = inputs
             self.future = self.pool.submit(self.prepare, inputs)
+        self.apply_prepared_playlist(inputs, now)
+
+        if self.active_inputs == inputs and self.serving_revision != self.desired_revision:
+            # An update for a later timeslot can leave the current feed unchanged.
+            self.serving_revision = self.desired_revision
+            self.published_revision = self.desired_revision
+
+        seek = mirror.get('live_hls_seek') or {}
+        if self.segments and seek.get('timestamp', 0) > self.last_seek:
+            self.last_seek = seek['timestamp']
+            position = self.clip_positions.get(str(seek.get('content_id')))
+            if position is not None:
+                self.position = position
+
+        now = time.time()
+        paused = mirror.get('playback_state') == 'paused'
+        buffered = self.queue_due_segments(inputs, now, paused)
+        if self.window and self.window[0][5] + 3300 <= now:
+            # A long pause can outlive its segment signatures.
+            self.generation = uuid4().hex
+            self.window = deque(
+                (duration, keys, boundary, starts,
+                 {quality: signed_url(key, 3600) for quality, key in keys.items()}, now)
+                for duration, keys, boundary, starts, _, _ in self.window
+            )
+            self.issued = 0
+            self.refresh_at = 0
+        if self.window and now >= self.refresh_at:
+            self.write_manifest()
+            self.refresh_at = now + 20
+        if self.window and (not self.issued or self.issued + 1500 < now):
+            self.issue_playlist_url(now)
+        if now >= self.last_status + 2:
+            state = 'error' if self.failed_inputs == inputs else 'preparing' if (
+                self.active_inputs != inputs or buffered < 9
+            ) else 'ready'
+            self.status(state, buffered >= 9)
+
+    def apply_prepared_playlist(self, inputs, now):
         at_boundary = not self.segments or self.segments[self.position][2]
         if self.future and self.future.done() and (at_boundary or self.pending_inputs != inputs):
             try:
@@ -409,56 +537,45 @@ class Channel:
                 self.retry_at = now + 60
             self.future = None
 
-        if self.active_inputs == inputs and self.serving_revision != self.desired_revision:
-            # An update for a later timeslot can leave the current feed unchanged.
-            self.serving_revision = self.desired_revision
-            self.published_revision = self.desired_revision
-
-        seek = mirror.get('live_hls_seek') or {}
-        if self.segments and seek.get('timestamp', 0) > self.last_seek:
-            self.last_seek = seek['timestamp']
-            position = self.clip_positions.get(str(seek.get('content_id')))
-            if position is not None:
-                self.position = position
-
+    def queue_due_segments(self, inputs, now, paused):
         buffered = sum(segment[0] for segment in self.window)
-        paused = mirror.get('playback_state') == 'paused'
-        if self.segments and (not paused or buffered < 9) and now >= self.next_at:
-            duration, key, boundary = self.segments[self.position]
+        if not self.segments:
+            return buffered
+        if not self.next_at or (self.was_paused and not paused):
+            self.next_at = now
+        self.was_paused = paused
+
+        count = 0
+        while self.next_at <= now and (not paused or buffered < 9) and count < MAX_CATCH_UP_SEGMENTS:
+            self.apply_prepared_playlist(inputs, now)
+            duration, keys, boundary = self.segments[self.position]
             self.last_content_id = self.clips_by_position.get(self.position, self.last_content_id)
             self.published_revision = self.serving_revision
-            start = self.next_at if 0 <= now - self.next_at < 1 else now
-            self.window.append((duration, key, boundary, start, signed_url(key, 3600), now))
+            urls = {quality: signed_url(key, 3600) for quality, key in keys.items()}
+            self.window.append((duration, keys, boundary, self.next_at, urls, now))
             self.position = (self.position + 1) % len(self.segments)
-            self.next_at = start + duration
+            self.next_at += duration
             buffered += duration
-            while buffered - self.window[0][0] >= 14:
+            count += 1
+            while buffered - self.window[0][0] >= PLAYLIST_WINDOW_SECONDS:
                 removed = self.window.popleft()
                 buffered -= removed[0]
                 self.discontinuities += int(removed[2])
                 self.sequence += 1
             self.refresh_at = 0
-        if self.window and self.window[0][5] + 3300 <= now:
-            # A long pause can outlive its segment signatures. Publish a new
-            # playlist URI before changing any segment URI in the old window.
-            self.generation = uuid4().hex
-            self.window = deque(
-                (duration, key, boundary, starts, signed_url(key, 3600), now)
-                for duration, key, boundary, starts, _, _ in self.window
-            )
-            self.issued = 0
-            self.refresh_at = 0
-        if self.window and now >= self.refresh_at:
-            self.write_manifest()
-            self.refresh_at = now + 20
-        if self.window and self.issued + 1500 < now:
-            self.url = signed_url(manifest_key(self.mirror_id, self.generation), 3600)
-            self.issued = now
-        if now >= self.last_status + 2:
-            state = 'error' if self.failed_inputs == inputs else 'preparing' if (
-                self.active_inputs != inputs or buffered < 9
-            ) else 'ready'
-            self.status(state, buffered >= 9)
+        return buffered
+
+
+def run_channel_tick(channel, mirror):
+    try:
+        channel.tick(mirror)
+    except Exception:
+        logger.exception('HLS publishing failed for screen %s', channel.mirror_id)
+        channel.refresh_at = 0
+        try:
+            channel.status('error', bool(channel.url))
+        except Exception:
+            logger.exception('Unable to record stream status for screen %s', channel.mirror_id)
 
 
 class Command(BaseCommand):
@@ -480,24 +597,32 @@ class Command(BaseCommand):
         channels = {}
         mirrors = {}
         renewal = {}
+        ticks = {}
         refresh_at = 0
         pool = ThreadPoolExecutor(max_workers=2)
         # Long draft conversions must not queue ahead of live schedule changes.
         publish_pool = ThreadPoolExecutor(max_workers=2)
+        tick_pool = ThreadPoolExecutor(max_workers=8)
+        manifest_pool = ThreadPoolExecutor(max_workers=12)
         try:
             while not stopping.wait(0.25):
                 now = time.monotonic()
                 if now >= refresh_at:
                     mirrors = {mirror['_id']: mirror for mirror in mirror_collection.find(query)}
                     refresh_at = now + 2
-                    for mirror_id in set(renewal) - mirrors.keys():
-                        channel = channels.pop(mirror_id, None)
-                        if channel and channel.window:
-                            client.delete_object(Bucket=BUCKET, Key=manifest_key(mirror_id, channel.generation))
-                        leases.delete_one({'_id': mirror_id, 'owner': owner})
-                        renewal.pop(mirror_id)
+                for mirror_id, tick in list(ticks.items()):
+                    if tick.done():
+                        ticks.pop(mirror_id)
+                for mirror_id in set(renewal) - mirrors.keys() - ticks.keys():
+                    channel = channels.pop(mirror_id, None)
+                    if channel and channel.window:
+                        channel.delete_manifests()
+                    leases.delete_one({'_id': mirror_id, 'owner': owner})
+                    renewal.pop(mirror_id)
                 for mirror_id, mirror in mirrors.items():
                     if not ObjectId.is_valid(mirror_id):
+                        continue
+                    if mirror_id in ticks:
                         continue
                     if time.monotonic() >= renewal.get(mirror_id, 0):
                         timestamp = time.time()
@@ -512,21 +637,18 @@ class Command(BaseCommand):
                             continue
                         renewal[mirror_id] = time.monotonic() + 15
                         if mirror_id not in channels:
-                            channels[mirror_id] = Channel(mirror_id, client, pool, publish_pool)
+                            channels[mirror_id] = Channel(mirror_id, client, pool, publish_pool, manifest_pool)
                     channel = channels.get(mirror_id)
                     if channel is None:
                         continue
-                    try:
-                        channel.tick(mirror)
-                    except Exception:
-                        logger.exception('HLS publishing failed for screen %s', mirror_id)
-                        channel.status('error')
-                        channel.refresh_at = 0
+                    ticks[mirror_id] = tick_pool.submit(run_channel_tick, channel, mirror)
         except KeyboardInterrupt:
             pass
         finally:
             signal.signal(signal.SIGTERM, old_handler)
             try:
+                tick_pool.shutdown(wait=True, cancel_futures=True)
+                manifest_pool.shutdown(wait=True, cancel_futures=True)
                 leases.delete_many({'owner': owner})
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)

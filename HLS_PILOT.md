@@ -2,7 +2,9 @@
 
 The Virtual Screen and standalone viewer play the server's HLS broadcast. Both show status when a stream is preparing or unavailable. Use a browser with native HLS or Media Source Extensions with H.264 support.
 
-Timeline changes are drafts until **Update Screen** is clicked. The worker prepares all items in the saved schedules and records an item count for the dashboard popup. The previous stream continues during preparation and switches at a clip boundary after a successful update. A failed update keeps the previous published playlist. When upgrading a screen that is already broadcasting, its saved timeline is adopted once as the initial published timeline. The current profile is 960 × 540 H.264 with AAC and cuts between items. Existing videos play in full unless a trim has been set explicitly.
+Timeline changes are drafts until **Update Screen** is clicked. The worker prepares all items in the saved schedules and records an item count for the dashboard popup. The previous stream continues during preparation and switches at a clip boundary after a successful update. A failed update keeps the previous published playlist. When upgrading a screen that is already broadcasting, its saved timeline is adopted once as the initial published timeline. Existing videos play in full unless a trim has been set explicitly.
+
+Published updates prepare aligned 360p, 540p, and 720p H.264/AAC renditions. Existing 540p segments are reused where available. Players choose among the renditions based on connection conditions. Existing published timelines keep their 540p feed until the next successful **Update Screen**, and the adaptive playlist becomes available once the live window contains all three renditions.
 
 ## Deploy
 
