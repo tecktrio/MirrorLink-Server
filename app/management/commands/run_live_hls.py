@@ -36,7 +36,9 @@ PLAYLIST_WINDOW_SECONDS = 24
 DEFAULT_QUALITY = '540p'
 # Width, height, average video bitrate, peak video bitrate, in kilobits.
 QUALITIES = {'360p': (640, 360, 450, 650), '540p': (960, 540, 1200, 1500),
-             '720p': (1280, 720, 2400, 3000)}
+             '720p': (1280, 720, 2400, 3000), '1080p': (1920, 1080, 4500, 5500),
+             '1440p': (2560, 1440, 8000, 10000), '2160p': (3840, 2160, 14000, 18000)}
+LEGACY_QUALITIES = ('360p', '540p', '720p')
 MEDIA_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,ogg,avi,image2,jpeg_pipe,png_pipe,webp_pipe,gif,bmp_pipe"
 
 
@@ -139,6 +141,8 @@ def build_segments(client, item, revision, quality, source_file, on_convert=None
             '-pix_fmt', 'yuv420p', '-b:v', f'{bitrate}k', '-maxrate', f'{peak}k',
             '-bufsize', f'{2 * peak}k', '-g', '50', '-keyint_min', '50', '-sc_threshold', '0',
         ]
+        if height > 720:
+            command += ['-threads:v', '2']
         if duration is not None:
             command += ['-t', str(duration)]
         command += [
@@ -166,7 +170,7 @@ def build_segments(client, item, revision, quality, source_file, on_convert=None
         return segments, False
 
 
-def build_renditions(client, item, adaptive, on_convert=None, report=None):
+def build_renditions(client, item, qualities, on_convert=None, report=None):
     with TemporaryDirectory() as directory:
         source = Path(directory) / f"source{Path(urlsplit(item[0]).path).suffix}"
 
@@ -177,7 +181,6 @@ def build_renditions(client, item, adaptive, on_convert=None, report=None):
 
         tracks = {}
         reused = True
-        qualities = QUALITIES if adaptive else (DEFAULT_QUALITY,)
         for index, quality in enumerate(qualities):
             def report_rendition(stage, fraction):
                 report(stage, quality, (index + fraction) / len(qualities))
@@ -205,6 +208,13 @@ def build_renditions(client, item, adaptive, on_convert=None, report=None):
             (duration, {quality: track[index][1] for quality, track in tracks.items()}, boundary)
             for index, (duration, _, boundary) in enumerate(base)
         ], reused
+
+
+def timeline_qualities(timeline):
+    timeline = timeline or {}
+    if timeline.get('qualities'):
+        return tuple(timeline['qualities'])
+    return LEGACY_QUALITIES if timeline.get('adaptive') else (DEFAULT_QUALITY,)
 
 
 def playlist_inputs(conductor, mirror, content_ids=None):
@@ -258,13 +268,14 @@ def missing_item_details(timeline, missing):
 
 
 class Channel:
-    def __init__(self, mirror_id, client, pool, publish_pool, manifest_pool=None):
+    def __init__(self, mirror_id, client, pool, publish_pool, manifest_pool, publish_qualities):
         self.mirror_id = mirror_id
         self.client = client
         self.conductor = MirrorConductor(mirror_id)
         self.pool = pool
         self.publish_pool = publish_pool
         self.manifest_pool = manifest_pool
+        self.publish_qualities = publish_qualities
         self.generation = uuid4().hex
         self.active_inputs = self.pending_inputs = self.failed_inputs = None
         self.future = None
@@ -273,7 +284,7 @@ class Channel:
         self.position = self.sequence = self.discontinuities = 0
         self.next_at = 0
         self.was_paused = False
-        self.adaptive_available = False
+        self.live_qualities = ()
         self.refresh_at = 0
         self.url = None
         self.issued = 0
@@ -297,9 +308,9 @@ class Channel:
     def prepare(self, inputs):
         segments = []
         positions = {}
-        for content_id, url, is_video, duration, adaptive in inputs:
+        for content_id, url, is_video, duration, qualities in inputs:
             positions.setdefault(content_id, len(segments))
-            prepared, _ = build_renditions(self.client, (url, is_video, duration), adaptive)
+            prepared, _ = build_renditions(self.client, (url, is_video, duration), qualities)
             segments.extend(prepared)
         return segments, positions
 
@@ -360,7 +371,8 @@ class Channel:
                     last_report = update
 
                 _, reused_segments = build_renditions(
-                    self.client, (url, is_video, duration), True, on_convert=show_conversion, report=report_conversion
+                    self.client, (url, is_video, duration), self.publish_qualities,
+                    on_convert=show_conversion, report=report_conversion,
                 )
                 reused += int(reused_segments)
                 converted += int(not reused_segments)
@@ -370,7 +382,8 @@ class Channel:
                 }})
                 if not progress.matched_count:
                     return
-            snapshot = {**timeline, 'media': media, 'revision': job['id'], 'adaptive': True}
+            snapshot = {**timeline, 'media': media, 'revision': job['id'], 'adaptive': True,
+                        'qualities': list(self.publish_qualities)}
             previous = mirror_collection.find_one(progress_filter, {'hls_timeline': 1})
             if previous is None:
                 return
@@ -382,7 +395,8 @@ class Channel:
                 'total': len(media), 'skipped': len(missing), 'skipped_items': skipped_items, 'reused': reused,
                 'percent': 100,
                 'converted': converted, 'active_count': len(active),
-                'changes_active_playlist': active != previous_active or not previous_timeline.get('adaptive'),
+                'changes_active_playlist': active != previous_active
+                or timeline_qualities(previous_timeline) != self.publish_qualities,
             }
             mirror_collection.update_one(progress_filter, {'$set': {
                 'hls_timeline': snapshot,
@@ -420,9 +434,9 @@ class Channel:
                 timeline = None
         self.bootstrapped = True
         self.desired_revision = (timeline or {}).get('revision')
-        adaptive = bool((timeline or {}).get('adaptive'))
+        qualities = timeline_qualities(timeline)
         self.inputs = (
-            tuple((*item, adaptive) for item in current_playlist(self.conductor, timeline))
+            tuple((*item, qualities) for item in current_playlist(self.conductor, timeline))
             if self.eligible else ()
         )
 
@@ -477,9 +491,13 @@ class Channel:
         self.put_playlist(self.media_key(quality), lines)
 
     def write_manifest(self):
-        adaptive = all(len(entry[1]) == len(QUALITIES) for entry in self.window)
-        qualities = QUALITIES if adaptive else (DEFAULT_QUALITY,)
-        if self.manifest_pool and adaptive:
+        qualities = tuple(quality for quality in QUALITIES if all(quality in entry[1] for entry in self.window))
+        if qualities != self.live_qualities:
+            if self.live_qualities:
+                self.generation = uuid4().hex
+            self.live_qualities = qualities
+            self.issued = 0
+        if self.manifest_pool and len(qualities) > 1:
             writes = [self.manifest_pool.submit(self.write_media_playlist, quality) for quality in qualities]
             wait(writes)
             for write in writes:
@@ -487,15 +505,13 @@ class Channel:
         else:
             for quality in qualities:
                 self.write_media_playlist(quality)
-        if adaptive != self.adaptive_available:
-            self.issued = 0
-        self.adaptive_available = adaptive
 
     def issue_playlist_url(self, now):
         key = self.media_key(DEFAULT_QUALITY)
-        if self.adaptive_available:
+        if len(self.live_qualities) > 1:
             lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-INDEPENDENT-SEGMENTS']
-            for quality, (width, height, bitrate, peak) in QUALITIES.items():
+            for quality in self.live_qualities:
+                width, height, bitrate, peak = QUALITIES[quality]
                 lines.extend([
                     f'#EXT-X-STREAM-INF:BANDWIDTH={(peak + 200) * 1000},'
                     f'AVERAGE-BANDWIDTH={(bitrate + 120) * 1000},RESOLUTION={width}x{height},FRAME-RATE=25.000',
@@ -517,7 +533,7 @@ class Channel:
             self.sequence = self.discontinuities = 0
             self.window.clear()
             self.issued = 0
-            self.adaptive_available = False
+            self.live_qualities = ()
 
     def tick(self, mirror):
         now = time.time()
@@ -660,6 +676,11 @@ class Command(BaseCommand):
     help = 'Publish the direct S3 HLS feeds for MirrorLink screens.'
 
     def handle(self, *args, **options):
+        max_quality = os.getenv('MIRRORLINK_HLS_MAX_QUALITY', '1080p').strip()
+        if max_quality not in ('720p', '1080p', '1440p', '2160p'):
+            raise CommandError('MIRRORLINK_HLS_MAX_QUALITY must be 720p, 1080p, 1440p, or 2160p.')
+        publish_qualities = tuple(quality for quality in QUALITIES
+                                  if QUALITIES[quality][1] <= QUALITIES[max_quality][1])
         scope = os.getenv('MIRRORLINK_HLS_SCREENS', '').split()
         if not all(ObjectId.is_valid(value) for value in scope):
             raise CommandError('MIRRORLINK_HLS_SCREENS must contain space-separated screen IDs.')
@@ -721,7 +742,9 @@ class Command(BaseCommand):
                             continue
                         renewal[mirror_id] = time.monotonic() + 15
                         if mirror_id not in channels:
-                            channels[mirror_id] = Channel(mirror_id, client, pool, publish_pool, manifest_pool)
+                            channels[mirror_id] = Channel(
+                                mirror_id, client, pool, publish_pool, manifest_pool, publish_qualities,
+                            )
                     channel = channels.get(mirror_id)
                     if channel is None:
                         continue

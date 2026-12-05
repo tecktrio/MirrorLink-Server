@@ -4,7 +4,7 @@ The Virtual Screen and standalone viewer play the server's HLS broadcast. Both s
 
 Timeline changes are drafts until **Update Screen** is clicked. The worker prepares all items in the saved schedules and records an item count for the dashboard popup. The previous stream continues during preparation and switches at a clip boundary after a successful update. A failed update keeps the previous published playlist. When upgrading a screen that is already broadcasting, its saved timeline is adopted once as the initial published timeline. Existing videos play in full unless a trim has been set explicitly.
 
-Published updates prepare aligned 360p, 540p, and 720p H.264/AAC renditions. Existing 540p segments are reused where available. Players choose among the renditions based on connection conditions. Existing published timelines keep their 540p feed until the next successful **Update Screen**, and the adaptive playlist becomes available once the live window contains all three renditions.
+Published updates prepare aligned H.264/AAC renditions at 25 fps. New updates default to 360p, 540p, 720p, and 1080p. Set `MIRRORLINK_HLS_MAX_QUALITY` in the worker environment to `720p`, `1080p`, `1440p`, or `2160p` to choose the ceiling for future updates. Restart the worker after changing it. Existing published timelines retain their original quality levels until the next successful **Update Screen**, and reusable lower-resolution segments are kept. Players select a rendition based on connection and device capabilities. Higher resolutions use more encoding resources, storage, and delivery bandwidth. Low-resolution sources can be upscaled, with detail limited by the original.
 
 ## Deploy
 
