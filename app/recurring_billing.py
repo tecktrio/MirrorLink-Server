@@ -47,9 +47,20 @@ def _provider(method, path, **kwargs):
             method, f"https://api.razorpay.com/v1/{path}",
             auth=(key, secret), timeout=10, **kwargs,
         )
-        response.raise_for_status()
+        if not response.ok:
+            try:
+                err_body = response.json()
+                desc = err_body.get("error", {}).get("description") or err_body.get("error", {}).get("reason")
+            except ValueError:
+                desc = None
+            print(f"[Razorpay] {method} {path} -> {response.status_code}: {response.text[:300]}", flush=True)
+            msg = f"Razorpay error ({response.status_code}): {desc}" if desc else f"Could not reach Razorpay subscription services ({response.status_code})."
+            raise RecurringBillingError(msg, 502)
         return response.json()
+    except RecurringBillingError:
+        raise
     except (requests.RequestException, ValueError) as exc:
+        print(f"[Razorpay] {method} {path} exception: {exc}", flush=True)
         raise RecurringBillingError("Could not reach Razorpay subscription services.") from exc
 
 
@@ -72,7 +83,7 @@ def _sync(admin, previous, entity, *, pending):
     if entity.get("id") != subscription_id or entity.get("plan_id") != previous["razorpay_plan_id"]:
         raise RecurringBillingError("Razorpay subscription does not match the selected plan.")
     provider_status = entity.get("status")
-    if pending and provider_status not in {"active", *_TERMINAL}:
+    if pending and provider_status not in {"active", "authenticated", *_TERMINAL}:
         return None
     field = "billing_checkout" if pending else "subscription"
     query = {"_id": admin["_id"], f"{field}.razorpay_subscription_id": subscription_id}
@@ -80,7 +91,7 @@ def _sync(admin, previous, entity, *, pending):
         administrators_collection.update_one(query, {"$unset": {field: ""}})
         return None
     current_end = entity.get("current_end") or previous.get("current_end")
-    status = "active" if provider_status == "active" or (current_end or 0) > time.time() else (provider_status or "inactive")
+    status = "active" if provider_status in {"active", "authenticated"} or (current_end or 0) > time.time() else (provider_status or "inactive")
     subscription = {
         **previous,
         "status": status,
@@ -92,6 +103,8 @@ def _sync(admin, previous, entity, *, pending):
         "total_count": entity.get("total_count", previous.get("total_count")),
     }
     subscription.pop("short_url", None)
+    replaces_sub_id = subscription.pop("replaces_subscription_id", None)
+    subscription.pop("expire_by", None)
     update = {"$set": {"subscription": subscription}}
     if pending:
         update["$unset"] = {"billing_checkout": ""}
@@ -99,6 +112,11 @@ def _sync(admin, previous, entity, *, pending):
         query["subscription"] = previous
     if administrators_collection.update_one(query, update).matched_count:
         users_collection.update_one({"_id": admin["_id"]}, {"$set": {"subscription": subscription}}, upsert=True)
+        if pending and replaces_sub_id and replaces_sub_id != subscription_id:
+            try:
+                _provider("POST", f"{_subscription_path(replaces_sub_id)}/cancel", json={"cancel_at_cycle_end": 0})
+            except RecurringBillingError as exc:
+                print(f"[Razorpay] Auto-cancel previous subscription {replaces_sub_id} skipped: {exc}", flush=True)
         return subscription
     return None
 
@@ -149,24 +167,43 @@ def delete_razorpay_plan(razorpay_plan_id):
     return True
 
 
-def start_checkout(admin, plan):
+def start_checkout(admin, plan, current_plan=None):
     provider_plan_id = _configured_plan(plan)
     if not os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip() or not re.fullmatch(r"plan_[A-Za-z0-9]+", provider_plan_id):
         raise RecurringBillingError("Monthly autopay for this plan is currently unavailable.", 503)
     current = refresh_subscription(admin)
-    if current.get("razorpay_subscription_id") and (
-        current.get("provider_status") not in _TERMINAL or (current.get("current_end") or 0) > time.time()
-    ):
+    is_current_active = (
+        current.get("status") == "active"
+        and (not current.get("current_end") or current["current_end"] > time.time())
+        and current.get("provider_status") not in _TERMINAL
+    )
+    current_amount = float((current_plan or {}).get("amount") or current.get("amount") or 0)
+    target_amount = float(plan.get("amount") or 0)
+
+    replaces_subscription_id = None
+    if is_current_active and current_amount > 0:
         if current.get("plan_id") == plan["plan_id"]:
-            return {"subscription": current, "status_text": "This subscription is already set up."}
-        raise RecurringBillingError("Cancel renewal on your current plan and wait for its billing period to end before changing plans.", 409)
+            if current.get("razorpay_subscription_id"):
+                return {"subscription": current, "status_text": "This subscription is already set up."}
+        elif target_amount < current_amount:
+            raise RecurringBillingError("Downgrading to a lower plan is not available. You can only upgrade to a higher plan.", 400)
+        elif current.get("razorpay_subscription_id"):
+            replaces_subscription_id = current["razorpay_subscription_id"]
 
     account = administrators_collection.find_one({"_id": admin["_id"]}, {"billing_checkout": 1}) or {}
     pending = account.get("billing_checkout") or {}
     if pending.get("razorpay_subscription_id"):
-        if pending["plan_id"] != plan["plan_id"]:
-            raise RecurringBillingError("You already have a pending checkout for another plan.", 409)
-        return {"checkout_url": _checkout_url(pending), "provider": "razorpay"}
+        stale = pending.get("plan_id") != plan["plan_id"]
+        if not stale:
+            try:
+                live_pending = _provider("GET", _subscription_path(pending["razorpay_subscription_id"]))
+                if live_pending.get("status") in _TERMINAL:
+                    stale = True
+            except RecurringBillingError:
+                stale = True
+        if not stale:
+            return {"checkout_url": _checkout_url(pending), "provider": "razorpay"}
+        administrators_collection.update_one({"_id": admin["_id"]}, {"$unset": {"billing_checkout": ""}})
 
     token = uuid.uuid4().hex
     now = int(time.time())
@@ -183,27 +220,37 @@ def start_checkout(admin, plan):
     try:
         details = _provider("GET", f"plans/{provider_plan_id}")
         item = details.get("item", {})
-        amount = int(Decimal(str(plan["amount"])) * 100)
-        if details.get("period") != "monthly" or details.get("interval") != 1 or item.get("amount") != amount or item.get("currency") != "INR":
+        expected_period = str(plan.get("period") or "monthly").lower()
+        expected_interval = max(1, int(plan.get("interval") or 1))
+        expected_currency = str(plan.get("currency") or "INR").upper()
+        amount = int(round(Decimal(str(plan["amount"])) * 100))
+        if (
+            details.get("period") != expected_period
+            or details.get("interval") != expected_interval
+            or item.get("amount") != amount
+            or item.get("currency") != expected_currency
+        ):
             raise RecurringBillingError("The Razorpay monthly plan does not match the advertised price.", 503)
         entity = _provider("POST", "subscriptions", json={
             "plan_id": provider_plan_id,
             "total_count": 120,
             "quantity": 1,
-            "customer_notify": False,
-            "expire_by": now + 3600,
+            "customer_notify": 1,
         })
         url = _checkout_url(entity)
         _subscription_path(entity.get("id"))
-        saved = administrators_collection.update_one(owner, {"$set": {"billing_checkout": {
+        checkout_doc = {
             "plan_id": plan["plan_id"],
             "plan_name": plan["name"],
             "amount": plan["amount"],
-            "currency": "INR",
+            "currency": expected_currency,
             "razorpay_plan_id": provider_plan_id,
             "razorpay_subscription_id": entity["id"],
             "short_url": url,
-        }}})
+        }
+        if replaces_subscription_id:
+            checkout_doc["replaces_subscription_id"] = replaces_subscription_id
+        saved = administrators_collection.update_one(owner, {"$set": {"billing_checkout": checkout_doc}})
         if not saved.matched_count:
             raise RecurringBillingError("Could not save the checkout. Try again.")
         return {"checkout_url": url, "provider": "razorpay"}
@@ -215,14 +262,26 @@ def start_checkout(admin, plan):
 def cancel_renewal(admin):
     current = admin.get("subscription") or {}
     subscription_id = current.get("razorpay_subscription_id")
-    if not subscription_id:
-        raise RecurringBillingError("This account has no autopay subscription.", 400)
     if current.get("cancel_at_cycle_end") or current.get("provider_status") in _TERMINAL:
         return current
-    entity = _provider("POST", f"{_subscription_path(subscription_id)}/cancel", json={"cancel_at_cycle_end": True})
-    if entity.get("id") != subscription_id or entity.get("plan_id") != current["razorpay_plan_id"]:
-        raise RecurringBillingError("Could not confirm cancellation.")
-    query = {"_id": admin["_id"], "subscription.razorpay_subscription_id": subscription_id}
+    if subscription_id:
+        try:
+            entity = _provider("POST", f"{_subscription_path(subscription_id)}/cancel", json={"cancel_at_cycle_end": 1})
+            if entity.get("id") != subscription_id:
+                raise RecurringBillingError("Could not confirm cancellation.")
+        except RecurringBillingError as exc:
+            # If Razorpay reports the subscription is already cancelled/completed/expired, sync local state cleanly
+            live = None
+            try:
+                live = _provider("GET", _subscription_path(subscription_id))
+            except RecurringBillingError:
+                pass
+            if not live or live.get("status") not in _TERMINAL:
+                raise exc
+    elif current.get("status") != "active":
+        raise RecurringBillingError("This account has no active autopay subscription.", 400)
+
+    query = {"_id": admin["_id"]}
     update = {"$set": {"subscription.cancel_at_cycle_end": True, "subscription.charge_at": None}}
     administrators_collection.update_one(query, update)
     users_collection.update_one(query, update)

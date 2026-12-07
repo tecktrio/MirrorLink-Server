@@ -552,7 +552,7 @@ class Billing(APIView):
                 chosen_plan = get_plan_by_id(request.data.get("plan_id"))
                 if chosen_plan is None or chosen_plan.get("is_active") is False or float(chosen_plan.get("amount") or 0) <= 0:
                     return error_response("Choose a valid monthly plan.", 400)
-                checkout = start_checkout(admin, chosen_plan)
+                checkout = start_checkout(admin, chosen_plan, current_plan=get_user_plan(admin))
                 return Response({"status_code": 200, "plan": chosen_plan, **checkout})
             except RecurringBillingError as exc:
                 return error_response(str(exc), exc.status)
