@@ -238,7 +238,7 @@ def start_checkout(admin, plan, current_plan=None):
             raise RecurringBillingError("The Razorpay monthly plan does not match the advertised price.", 503)
         entity = _provider("POST", "subscriptions", json={
             "plan_id": provider_plan_id,
-            "total_count": 120,
+            "total_count": 36,
             "quantity": 1,
             "customer_notify": 1,
         })
