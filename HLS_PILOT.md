@@ -16,6 +16,16 @@ Published updates prepare aligned H.264/AAC renditions at 25 fps. New updates de
 
 The worker stores reusable media in `hls/assets/` and a manifest in `hls/channels/<screen-id>/<generation>.m3u8`. A lifecycle rule can expire abandoned channel objects after a day. Keep prepared assets and their cache indexes outside that rule.
 
+If MongoDB majority acknowledgement is delaying playback and one host owns all feeds, `MIRRORLINK_HLS_SINGLE_WORKER=1` uses a local lock for worker ownership and primary acknowledgement for playback status. Published timelines retain the configured write concern. Remove this setting before adding workers on other hosts so they coordinate through MongoDB leases.
+
+## Scaling on one host
+
+The API reuses successful playback status lookups for one second per API process. Viewer reconnect polls are staggered. Playlist freshness and URL expiry are still evaluated on every response.
+
+The HLS worker keeps screen discovery separate from live publishing and schedules available screens in least-recently-processed order. FFmpeg runs in separate child processes. Draft updates and live preparation have independent queues so draft conversions cannot take every preparation slot. Tune `MIRRORLINK_HLS_TICK_WORKERS` (default 8), `MIRRORLINK_HLS_MANIFEST_WORKERS` (12), `MIRRORLINK_HLS_PREPARE_WORKERS` (2), and `MIRRORLINK_HLS_PUBLISH_WORKERS` (1) after measuring CPU, memory, and playlist freshness. Restart the worker to apply new values.
+
+Load-test on a staging instance at 100, 300, and 1,000 active feeds with ten viewers per feed. Test overlapping timeline publishes, viewer startup, and recovery after a worker restart. Record playlist age, API latency, stall rate, memory, and CloudFront traffic before raising live capacity.
+
 ## CloudFront segment delivery pilot
 
 1. Create a CloudFront standard distribution with the existing S3 bucket's regional REST endpoint as the origin. Configure Origin Access Control to always sign origin requests and grant `s3:GetObject` only for `hls/assets/*`, scoped to the distribution ARN. Merge that grant into the existing bucket policy and retain S3 Block Public Access.

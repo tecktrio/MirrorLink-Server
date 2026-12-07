@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import logging
@@ -17,7 +18,9 @@ from uuid import uuid4
 
 from bson import ObjectId
 from django.core.management.base import BaseCommand, CommandError
-from pymongo.errors import DuplicateKeyError
+from pymongo import timeout
+from pymongo.errors import DuplicateKeyError, PyMongoError
+from pymongo.write_concern import WriteConcern
 
 from app.views import get_owner_by_admin_id, plan_is_active
 from app.conductor import MirrorConductor
@@ -268,7 +271,7 @@ def missing_item_details(timeline, missing):
 
 
 class Channel:
-    def __init__(self, mirror_id, client, pool, publish_pool, manifest_pool, publish_qualities):
+    def __init__(self, mirror_id, client, pool, publish_pool, manifest_pool, publish_qualities, status_collection):
         self.mirror_id = mirror_id
         self.client = client
         self.conductor = MirrorConductor(mirror_id)
@@ -276,6 +279,7 @@ class Channel:
         self.publish_pool = publish_pool
         self.manifest_pool = manifest_pool
         self.publish_qualities = publish_qualities
+        self.status_collection = status_collection
         self.generation = uuid4().hex
         self.active_inputs = self.pending_inputs = self.failed_inputs = None
         self.future = None
@@ -455,7 +459,7 @@ class Channel:
 
     def status(self, state, available=False):
         now = time.time()
-        mirror_collection.update_one({'_id': self.mirror_id}, {'$set': {'live_hls': {
+        self.status_collection.update_one({'_id': self.mirror_id}, {'$set': {'live_hls': {
             'state': state, 'available': available, 'updated': now, 'url': self.url,
             'manifest_issued': self.issued, 'generation': self.generation,
             'revision': self.published_revision,
@@ -675,7 +679,23 @@ def run_channel_tick(channel, mirror):
 class Command(BaseCommand):
     help = 'Publish the direct S3 HLS feeds for MirrorLink screens.'
 
+    def add_arguments(self, parser):
+        for name in ('tick-workers', 'manifest-workers', 'prepare-workers', 'publish-workers'):
+            parser.add_argument(f'--{name}', type=int)
+
     def handle(self, *args, **options):
+        worker_counts = {}
+        for name, default in (('tick_workers', 8), ('manifest_workers', 12),
+                              ('prepare_workers', 2), ('publish_workers', 1)):
+            try:
+                count = options.get(name)
+                if count is None:
+                    count = int(os.getenv(f'MIRRORLINK_HLS_{name.upper()}', str(default)))
+            except ValueError as exc:
+                raise CommandError(f'{name} must be a positive integer.') from exc
+            if count < 1:
+                raise CommandError(f'{name} must be a positive integer.')
+            worker_counts[name] = count
         max_quality = os.getenv('MIRRORLINK_HLS_MAX_QUALITY', '1080p').strip()
         if max_quality not in ('720p', '1080p', '1440p', '2160p'):
             raise CommandError('MIRRORLINK_HLS_MAX_QUALITY must be 720p, 1080p, 1440p, or 2160p.')
@@ -696,67 +716,116 @@ class Command(BaseCommand):
 
         query = {'_id': {'$in': [item for value in scope for item in (ObjectId(value), value)]}} if scope else {}
         leases = mirror_collection.database['live_hls_leases']
+        status_collection = mirror_collection
+        single_worker = os.getenv('MIRRORLINK_HLS_SINGLE_WORKER') == '1'
+        worker_lock = None
+        if single_worker:
+            worker_lock = (Path(BASE_DIR) / '.hls-worker.lock').open('a')
+            try:
+                fcntl.flock(worker_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                worker_lock.close()
+                raise CommandError('A local HLS worker already holds the lock.') from exc
+            status_collection = status_collection.with_options(write_concern=WriteConcern(w=1))
         owner = uuid4().hex
         stopping = Event()
+        wake = Event()
         old_handler = signal.signal(signal.SIGTERM, lambda *_: stopping.set())
         channels = {}
         mirrors = {}
         renewal = {}
         ticks = {}
+        last_queued = {}
         refresh_at = 0
-        pool = ThreadPoolExecutor(max_workers=2)
+        discovery = None
+        discovery_pool = ThreadPoolExecutor(max_workers=1)
+        pool = ThreadPoolExecutor(max_workers=worker_counts['prepare_workers'])
         # Long draft conversions must not queue ahead of live schedule changes.
-        publish_pool = ThreadPoolExecutor(max_workers=2)
-        tick_pool = ThreadPoolExecutor(max_workers=8)
-        manifest_pool = ThreadPoolExecutor(max_workers=12)
+        publish_pool = ThreadPoolExecutor(max_workers=worker_counts['publish_workers'])
+        tick_pool = ThreadPoolExecutor(max_workers=worker_counts['tick_workers'])
+        manifest_pool = ThreadPoolExecutor(max_workers=worker_counts['manifest_workers'])
+
+        def discover_screens():
+            with timeout(5):
+                return {mirror['_id']: mirror for mirror in mirror_collection.find(query)}
+
+        def tick_screen(mirror, renew_at):
+            mirror_id = mirror['_id']
+            acquired = single_worker
+            if not single_worker and time.monotonic() >= renew_at:
+                timestamp = time.time()
+                try:
+                    with timeout(5):
+                        leases.update_one(
+                            {'_id': mirror_id, '$or': [{'owner': owner}, {'expires': {'$lt': timestamp}}]},
+                            {'$set': {'owner': owner, 'expires': timestamp + 60}}, upsert=True,
+                        )
+                except DuplicateKeyError:
+                    channels.pop(mirror_id, None)
+                    return time.monotonic() + 2
+                except PyMongoError:
+                    logger.exception('Could not renew HLS lease for screen %s', mirror_id)
+                    return 0
+                renew_at = time.monotonic() + 15
+                acquired = True
+            if mirror_id not in channels and acquired:
+                channels[mirror_id] = Channel(
+                    mirror_id, client, pool, publish_pool, manifest_pool, publish_qualities, status_collection,
+                )
+            channel = channels.get(mirror_id)
+            if channel is not None:
+                run_channel_tick(channel, mirror)
+            return renew_at
+
         try:
-            while not stopping.wait(0.25):
+            while not stopping.is_set():
+                wake.clear()
                 now = time.monotonic()
-                if now >= refresh_at:
-                    mirrors = {mirror['_id']: mirror for mirror in mirror_collection.find(query)}
+                if discovery is not None and discovery.done():
+                    try:
+                        mirrors = discovery.result()
+                    except PyMongoError:
+                        logger.exception('Could not refresh HLS screen list')
+                    discovery = None
                     refresh_at = now + 2
+                if discovery is None and now >= refresh_at:
+                    discovery = discovery_pool.submit(discover_screens)
                 for mirror_id, tick in list(ticks.items()):
                     if tick.done():
                         ticks.pop(mirror_id)
+                        renewal[mirror_id] = tick.result()
                 for mirror_id in set(renewal) - mirrors.keys() - ticks.keys():
                     channel = channels.pop(mirror_id, None)
                     if channel and channel.window:
                         channel.delete_manifests()
-                    leases.delete_one({'_id': mirror_id, 'owner': owner})
+                    if not single_worker:
+                        leases.delete_one({'_id': mirror_id, 'owner': owner})
                     renewal.pop(mirror_id)
-                for mirror_id, mirror in mirrors.items():
-                    if not ObjectId.is_valid(mirror_id):
-                        continue
-                    if mirror_id in ticks:
-                        continue
-                    if time.monotonic() >= renewal.get(mirror_id, 0):
-                        timestamp = time.time()
-                        try:
-                            leases.update_one(
-                                {'_id': mirror_id, '$or': [{'owner': owner}, {'expires': {'$lt': timestamp}}]},
-                                {'$set': {'owner': owner, 'expires': timestamp + 60}}, upsert=True,
-                            )
-                        except DuplicateKeyError:
-                            channels.pop(mirror_id, None)
-                            renewal[mirror_id] = time.monotonic() + 2
-                            continue
-                        renewal[mirror_id] = time.monotonic() + 15
-                        if mirror_id not in channels:
-                            channels[mirror_id] = Channel(
-                                mirror_id, client, pool, publish_pool, manifest_pool, publish_qualities,
-                            )
-                    channel = channels.get(mirror_id)
-                    if channel is None:
-                        continue
-                    ticks[mirror_id] = tick_pool.submit(run_channel_tick, channel, mirror)
+                    last_queued.pop(mirror_id, None)
+                slots = worker_counts['tick_workers'] - len(ticks)
+                if slots:
+                    ready = sorted(
+                        (mid for mid in mirrors if mid not in ticks and ObjectId.is_valid(mid)
+                         and now - last_queued.get(mid, 0) >= 0.25),
+                        key=lambda mid: last_queued.get(mid, 0),
+                    )
+                    for mirror_id in ready[:slots]:
+                        last_queued[mirror_id] = now
+                        ticks[mirror_id] = tick_pool.submit(tick_screen, mirrors[mirror_id], renewal.get(mirror_id, 0))
+                        ticks[mirror_id].add_done_callback(lambda _: wake.set())
+                wake.wait(0.25)
         except KeyboardInterrupt:
             pass
         finally:
             signal.signal(signal.SIGTERM, old_handler)
             try:
+                discovery_pool.shutdown(wait=True, cancel_futures=True)
                 tick_pool.shutdown(wait=True, cancel_futures=True)
                 manifest_pool.shutdown(wait=True, cancel_futures=True)
-                leases.delete_many({'owner': owner})
+                if single_worker:
+                    worker_lock.close()
+                else:
+                    leases.delete_many({'owner': owner})
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
                 publish_pool.shutdown(wait=False, cancel_futures=True)

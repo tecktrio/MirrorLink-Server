@@ -15,8 +15,10 @@ import requests
 import subprocess
 import shutil
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 from bson import ObjectId
 from django.conf import settings
+from django.core.cache import caches
 from django.core.mail import EmailMultiAlternatives
 from django.contrib.auth.hashers import make_password, check_password
 from django.http import JsonResponse
@@ -124,12 +126,48 @@ def serialize_doc(obj):
 
 
 DEMO_MIRROR_ID = "demo_screen_mock_id"
+STREAM_POLL_CACHE_SECONDS = 1
+STREAM_POLL_LOCKS = tuple(Lock() for _ in range(256))
 
 
 def display_screen(mirror_id):
     if not isinstance(mirror_id, str) or not ObjectId.is_valid(mirror_id):
         return None
     return mirror_collection.find_one({'_id': {'$in': [ObjectId(mirror_id), mirror_id]}})
+
+
+def live_screen_access(mirror_id):
+    mirror = display_screen(mirror_id)
+    if not mirror:
+        return None, 404, 'Screen not found'
+    if mirror.get('is_active') is False or str(mirror.get('status', '')).lower() in ('inactive', 'disabled'):
+        return None, 423, 'Screen is inactive'
+    if not plan_is_active(get_owner_by_admin_id(mirror.get('administrator_id'))):
+        return None, 402, 'Subscription required'
+    return mirror, 200, 'ok'
+
+
+def live_screen_poll(mirror_id):
+    if not isinstance(mirror_id, str) or not ObjectId.is_valid(mirror_id):
+        return None, 404, 'Screen not found'
+    cache = caches['live_stream_status']
+    key = f'live-screen-poll:v1:{mirror_id}'
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    with STREAM_POLL_LOCKS[hash(mirror_id) % len(STREAM_POLL_LOCKS)]:
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        mirror, status, message = live_screen_access(mirror_id)
+        if mirror is None:
+            return None, status, message
+        response = (
+            {field: mirror[field] for field in ('_id', 'mirror_name', 'live_hls', 'playback_state') if field in mirror},
+            status, message,
+        )
+        cache.set(key, response, timeout=STREAM_POLL_CACHE_SECONDS)
+        return response
 
 
 def owned_screen(mirror_id, owner_id):
@@ -2567,13 +2605,11 @@ class Mirror(APIView):
             mirror_id = request.data.get('mirror_id')
             if mirror_id == DEMO_MIRROR_ID:
                 return Response({'status_text': 'The demo does not have a live HLS feed.'}, status=410)
-            mirror = display_screen(mirror_id)
+            mirror, status, message = (
+                live_screen_poll(mirror_id) if service == 'GetLiveStream' else live_screen_access(mirror_id)
+            )
             if not mirror:
-                return Response({'status_text': 'Screen not found'}, status=404)
-            if mirror.get('is_active') is False or str(mirror.get('status', '')).lower() in ('inactive', 'disabled'):
-                return Response({'status_text': 'Screen is inactive'}, status=423)
-            if not plan_is_active(get_owner_by_admin_id(mirror.get('administrator_id'))):
-                return Response({'status_text': 'Subscription required'}, status=402)
+                return Response({'status_text': message}, status=status)
             if service != 'GetLiveStream':
                 mirror_collection.update_one(
                     {'_id': mirror['_id']}, {'$set': {'last_active_timestamp': time.time()}}

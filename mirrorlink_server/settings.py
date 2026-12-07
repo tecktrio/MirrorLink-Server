@@ -86,6 +86,15 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = 'mirrorlink_server.wsgi.application'
+
+CACHES = {
+    'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'},
+    'live_stream_status': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'screenpilot-live-stream-status',
+        'OPTIONS': {'MAX_ENTRIES': 4096},
+    },
+}
 ASGI_APPLICATION = 'mirrorlink_server.asgi.application'
 
 
