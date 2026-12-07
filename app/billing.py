@@ -1,4 +1,3 @@
-import json
 import os
 import time
 
@@ -8,9 +7,8 @@ from rest_framework.views import APIView
 
 from .models import administrators_collection, users_collection, plans_collection
 from .models import mirror_collection, sites_collection
+from .recurring_billing import RecurringBillingError, RazorpayWebhook, cancel_renewal, refresh_subscription, start_checkout
 
-DEFAULT_BIGBURRY_GATEWAY_URL = "https://ppgmyyxzrlemjgegnbou.supabase.co/functions/v1/payment-service"
-DEFAULT_BIGBURRY_PAYMENTS_WEB_URL = "https://payments.bigburry.com"
 SOURCE_APP_NAME = os.environ.get("BIGBURRY_SOURCE_APP", "mirrorlink").strip() or "mirrorlink"
 
 FREE_PLAN = {
@@ -29,12 +27,30 @@ FREE_PLAN = {
     "description": "Essential features to get started with 1 screen and unlimited content.",
     "benefits": [
         "1 site",
-        "1 mirror",
+        "1 screen",
         "Unlimited content on mirror",
         "Unlimited logins for mirror",
         "Menus, streaming, queue displays and ad management",
         "All core features included",
     ],
+}
+
+STARTER_PLAN = {
+    **FREE_PLAN,
+    "plan_id": "mirrorlink-starter-monthly",
+    "name": "ScreenPilot Starter",
+    "amount": 1.00,
+}
+
+STANDARD_PLAN = {
+    **FREE_PLAN,
+    "plan_id": "mirrorlink-standard-monthly",
+    "name": "ScreenPilot Standard",
+    "amount": 499.00,
+    "mirrors_per_site": 2,
+    "max_mirrors": 2,
+    "description": "Manage two screens at one site with unlimited content.",
+    "benefits": ["1 site", "2 screens", *FREE_PLAN["benefits"][2:]],
 }
 
 BUSINESS_PLAN = {
@@ -45,15 +61,15 @@ BUSINESS_PLAN = {
     "period": "monthly",
     "interval": 1,
     "total_count": 120,
-    "sites": 10,
-    "mirrors_per_site": 50,
-    "max_mirrors": 500,
+    "sites": None,
+    "mirrors_per_site": None,
+    "max_mirrors": None,
     "contents_per_mirror": None,
     "total_contents": None,
     "description": "Full ScreenPilot toolkit ready to scale with your business.",
     "benefits": [
-        "Up to 10 sites",
-        "Up to 50 mirrors at each site",
+        "Unlimited sites",
+        "Unlimited screens",
         "Unlimited content on every mirror",
         "Unlimited logins for every mirror",
         "Menus, streaming, queue displays and ad management",
@@ -61,7 +77,7 @@ BUSINESS_PLAN = {
     ],
 }
 
-PLANS = [FREE_PLAN, BUSINESS_PLAN]
+PLANS = [STARTER_PLAN, STANDARD_PLAN, BUSINESS_PLAN]
 
 # Backward compatibility alias
 PLAN = BUSINESS_PLAN
@@ -272,15 +288,7 @@ def convert_inr_to_country(amount_inr, country_code=None, country_name=None):
 
 
 def get_current_plan():
-    """Fetch the active business plan from the MongoDB plans collection, or return default."""
-    try:
-        doc = plans_collection.find_one({"plan_id": BUSINESS_PLAN["plan_id"]}) or plans_collection.find_one({"name": BUSINESS_PLAN["name"]})
-        if doc:
-            clean = dict(doc)
-            clean.pop("_id", None)
-            return clean
-    except Exception as exc:
-        print(f"[Billing] Error reading plan from database: {exc}", flush=True)
+    """Return the default Business plan."""
     return BUSINESS_PLAN
 
 
@@ -288,7 +296,7 @@ def get_plan_by_id(plan_id):
     """Retrieve plan by id or name from memory or DB."""
     if not plan_id:
         return None
-    for p in PLANS:
+    for p in (*PLANS, FREE_PLAN):
         if p.get("plan_id") == plan_id or p.get("name") == plan_id:
             return p
     try:
@@ -303,28 +311,8 @@ def get_plan_by_id(plan_id):
 
 
 def get_all_plans():
-    """Return all available plans."""
-    db_plans = []
-    try:
-        cursor = plans_collection.find({})
-        for doc in cursor:
-            clean = dict(doc)
-            clean.pop("_id", None)
-            db_plans.append(clean)
-    except Exception:
-        pass
-
-    if db_plans:
-        plan_map = {p.get("plan_id"): p for p in db_plans if p.get("plan_id")}
-        result = []
-        for default_p in PLANS:
-            p_id = default_p["plan_id"]
-            if p_id in plan_map:
-                result.append({**default_p, **plan_map[p_id]})
-            else:
-                result.append(default_p)
-        return result
-    return list(PLANS)
+    """Return independent plan records for request-specific currency conversions."""
+    return [dict(plan) for plan in PLANS]
 
 
 def get_user_plan(user):
@@ -332,43 +320,34 @@ def get_user_plan(user):
     sub = (user or {}).get("subscription", {})
     plan_id = sub.get("plan_id")
     plan_name = sub.get("plan_name")
+    if plan_id != FREE_PLAN["plan_id"] and sub.get("current_end") and sub["current_end"] <= time.time():
+        return STARTER_PLAN
     if plan_id:
         found = get_plan_by_id(plan_id)
         if found:
             return found
     if plan_name:
-        for p in PLANS:
+        for p in (*PLANS, FREE_PLAN):
             if p.get("name") == plan_name:
                 return p
     if sub.get("status") == "active":
         return BUSINESS_PLAN
-    return FREE_PLAN
+    return STARTER_PLAN
 
 
 def get_user_plan_limits(user):
     """Return enforce limits for a user based on their subscription."""
     plan = get_user_plan(user) or FREE_PLAN
+    sites = plan.get("sites", 1)
+    per_site = plan.get("mirrors_per_site", 1)
+    default_total = sites * per_site if sites is not None and per_site is not None else None
     return {
-        "sites": plan.get("sites", 1),
-        "mirrors_per_site": plan.get("mirrors_per_site", 1),
-        "max_mirrors": plan.get("max_mirrors") or (plan.get("sites", 1) * plan.get("mirrors_per_site", 1)),
+        "sites": sites,
+        "mirrors_per_site": per_site,
+        "max_mirrors": plan.get("max_mirrors", default_total),
         "contents_per_mirror": plan.get("contents_per_mirror"),
         "total_contents": plan.get("total_contents"),
     }
-
-
-def get_bigburry_config():
-    session_url = os.environ.get(
-        "BIGBURRY_PAYMENT_SERVICE_URL",
-        f"{DEFAULT_BIGBURRY_GATEWAY_URL}/create-session"
-    ).strip()
-    verify_url = os.environ.get(
-        "BIGBURRY_VERIFY_SERVICE_URL",
-        f"{DEFAULT_BIGBURRY_GATEWAY_URL}/verify-transaction"
-    ).strip()
-    web_url = os.environ.get("PAYMENTS_WEB_URL", DEFAULT_BIGBURRY_PAYMENTS_WEB_URL).strip().rstrip("/")
-    source_app = SOURCE_APP_NAME
-    return session_url, verify_url, web_url, source_app
 
 
 def admin_from_key(login_key):
@@ -406,8 +385,8 @@ def activate_user_subscription(admin_id, plan=None, order_id=None, payment_id=No
         "status": "active",
         "current_start": now,
         "current_end": one_month_later,
-        "charge_at": one_month_later,
-        "source_app": SOURCE_APP_NAME,
+        "charge_at": one_month_later if chosen_plan["amount"] else None,
+        "source_app": metadata.get("source_app", SOURCE_APP_NAME),
         "order_id": order_id or metadata.get("order_id"),
         "payment_id": payment_id or metadata.get("payment_id"),
         "last_payment_at": now,
@@ -427,7 +406,7 @@ def activate_user_subscription(admin_id, plan=None, order_id=None, payment_id=No
 
 
 class Billing(APIView):
-    """Handle subscription sessions, currency conversion, and verification through BigBurry Payments."""
+    """Handle the plan catalog, currency conversion, and Razorpay subscriptions."""
 
     def post(self, request):
         service = request.data.get("service")
@@ -441,6 +420,8 @@ class Billing(APIView):
         if service == "convert_currency":
             plan_id = request.data.get("plan_id")
             current_plan = get_plan_by_id(plan_id) if plan_id else get_current_plan()
+            if current_plan is None:
+                return error_response("Choose a valid plan.", 400)
             inr_amount = float(current_plan.get("amount", BUSINESS_PLAN["amount"]))
             country_code = request.data.get("country_code")
             country_name = request.data.get("country_name")
@@ -467,6 +448,8 @@ class Billing(APIView):
         if service == "get_plan":
             plan_id = request.data.get("plan_id")
             current_plan = get_plan_by_id(plan_id) if plan_id else get_current_plan()
+            if current_plan is None:
+                return error_response("Choose a valid plan.", 400)
             inr_amount = float(current_plan.get("amount", BUSINESS_PLAN["amount"]))
             country_code = request.data.get("country_code")
             country_name = request.data.get("country_name")
@@ -494,8 +477,12 @@ class Billing(APIView):
             admin = admin_from_key(request.data.get("login_key"))
             if not admin:
                 return error_response("Please sign in to view subscription details.", 401)
-            saved = dict(admin.get("subscription", {}))
-            is_active = (saved.get("status") == "active" and bool(saved.get("plan_id"))) or (not saved.get("plan_id") or saved.get("plan_id") == FREE_PLAN["plan_id"])
+            try:
+                saved = dict(refresh_subscription(admin))
+            except RecurringBillingError:
+                saved = dict(admin.get("subscription", {}))
+            admin = {**admin, "subscription": saved}
+            is_active = (saved.get("status") == "active" and bool(saved.get("plan_id"))) or saved.get("plan_id") == FREE_PLAN["plan_id"]
 
             # Check if active subscription has passed current_end
             current_end = saved.get("current_end")
@@ -540,191 +527,31 @@ class Billing(APIView):
                 "subscription": saved,
             })
 
-        if service == "create_subscription":
-            plan_id = request.data.get("plan_id")
-            chosen_plan = get_plan_by_id(plan_id) if plan_id else get_current_plan()
+        if service in ("create_subscription", "cancel_renewal"):
             admin = admin_from_key(request.data.get("login_key"))
             if not admin:
-                return error_response("Sign in to your MirrorLink account before subscribing.", 401)
-            
-            saved = admin.get("subscription", {})
-            if saved.get("status") == "active" and (saved.get("current_end", 0) > int(time.time())):
-                if saved.get("plan_id") == chosen_plan.get("plan_id"):
-                    return Response({
-                        "status_text": f"Your {chosen_plan.get('name', 'subscription')} is already active.",
-                        "status_code": 200,
-                        "subscription_status": "active",
-                        "plan": chosen_plan,
-                    })
-
-            # Check if plan is FREE (amount == 0)
-            if float(chosen_plan.get("amount", 0)) == 0:
-                sub_data = activate_user_subscription(
-                    admin["_id"],
-                    plan=chosen_plan,
-                    order_id=f"free_{int(time.time())}",
-                    payment_id="free_tier"
-                )
-                return Response({
-                    "status_code": 200,
-                    "status_text": "Free subscription plan activated successfully!",
-                    "subscription_status": "active",
-                    "subscription": sub_data,
-                    "plan": chosen_plan,
-                })
-
-            session_url, _, web_url, source_app = get_bigburry_config()
-            customer_name = admin.get("username") or admin.get("email_id") or "MirrorLink User"
-            customer_email = admin.get("email_id") or admin.get("email") or ""
-
-            # Check if user selected another country/currency or default INR
-            inr_amount = float(chosen_plan.get("amount", BUSINESS_PLAN["amount"]))
-
-            # Always record the charge amount
-            payload = {
-                "sourceApp": source_app,
-                "amount": inr_amount,
-                "currency": "INR",
-                "productName": chosen_plan.get("name", BUSINESS_PLAN["name"]),
-                "customerName": customer_name,
-                "customerEmail": customer_email,
-            }
-
+                return error_response("Sign in to manage your subscription.", 401)
             try:
-                resp = requests.post(session_url, json=payload, timeout=12)
-                resp.raise_for_status()
-                data = resp.json()
-                session_id = data.get("sessionId")
-                if not session_id:
-                    return error_response("BigBurry Payments did not return a valid session ID.", 502)
-
-                checkout_url = f"{web_url}/?session_id={session_id}"
-                return Response({
-                    "status_code": 200,
-                    "session_id": session_id,
-                    "checkout_url": checkout_url,
-                    "plan": chosen_plan,
-                })
-            except requests.RequestException as e:
-                return error_response(f"Could not reach BigBurry payment server: {str(e)}", 502)
+                if service == "cancel_renewal":
+                    return Response({"status_code": 200, "subscription": cancel_renewal(admin)})
+                chosen_plan = next((p for p in PLANS if p["plan_id"] == request.data.get("plan_id")), None)
+                if chosen_plan is None:
+                    return error_response("Choose a valid monthly plan.", 400)
+                checkout = start_checkout(admin, chosen_plan)
+                return Response({"status_code": 200, "plan": chosen_plan, **checkout})
+            except RecurringBillingError as exc:
+                return error_response(str(exc), exc.status)
 
         if service == "verify_subscription":
-            admin = admin_from_key(request.data.get("login_key"))
-            if not admin:
-                return error_response("Sign in to your MirrorLink account before verifying payment.", 401)
-
-            order_id = request.data.get("order_id") or request.data.get("orderId")
-            payment_id = request.data.get("payment_id") or request.data.get("paymentId")
-            signature = request.data.get("signature") or request.data.get("razorpay_signature")
-            plan_id = request.data.get("plan_id")
-            chosen_plan = get_plan_by_id(plan_id) or BUSINESS_PLAN
-
-            if not order_id or not payment_id:
-                return error_response("order_id and payment_id are required for verification.", 400)
-
-            # Replay defense check: verify order_id not consumed already by another user
-            existing = administrators_collection.find_one({"subscription.order_id": order_id})
-            if existing and existing["_id"] != admin["_id"]:
-                return error_response("This payment order has already been consumed by another account.", 409)
-
-            _, verify_url, _, source_app = get_bigburry_config()
-
-            # Local development mock support as specified in BigBurry payments guide
-            is_dev_mock = os.environ.get("ENV") != "production" and str(order_id).startswith("mock_order_")
-            verified = is_dev_mock
-
-            if not is_dev_mock:
-                max_retries = 3
-                for attempt in range(max_retries):
-                    try:
-                        verify_res = requests.get(
-                            f"{verify_url}?orderId={requests.utils.quote(str(order_id))}",
-                            timeout=10,
-                        )
-                        if verify_res.ok:
-                            verify_data = verify_res.json()
-                            if verify_data.get("status") == "success":
-                                resp_source = verify_data.get("sourceApp")
-                                if resp_source and resp_source != source_app:
-                                    return error_response(f"Cross-application payment mismatch: {resp_source}", 403)
-                                verified = True
-                                break
-                    except requests.RequestException:
-                        pass
-                    if attempt < max_retries - 1:
-                        time.sleep(1.5)
-
-            if not verified:
-                return error_response("Payment was not confirmed by the BigBurry payment gateway.", 402)
-
-            sub_data = activate_user_subscription(
-                admin["_id"],
-                plan=chosen_plan,
-                order_id=order_id,
-                payment_id=payment_id,
-                metadata={"signature": signature}
-            )
-
-            return Response({
-                "status_code": 200,
-                "status_text": "Subscription payment confirmed and activated.",
-                "subscription_status": "active",
-                "subscription": sub_data,
-            })
+            return error_response("Open the pricing page to authorize monthly autopay.", 410)
 
         return error_response("Unknown billing service.", 400)
 
 
 class BigBurryWebhook(APIView):
-    """Receive payment status notifications from BigBurry Payments Server."""
+    """Acknowledge callbacks for the retired one-time checkout."""
     authentication_classes = []
     permission_classes = []
 
     def post(self, request):
-        try:
-            payload = request.data if isinstance(request.data, dict) else json.loads(request.body.decode("utf-8"))
-            event_type = payload.get("type") or payload.get("event")
-            status = payload.get("status")
-            order_id = payload.get("orderId") or payload.get("order_id")
-            payment_id = payload.get("paymentId") or payload.get("payment_id")
-            source_app = payload.get("sourceApp") or payload.get("source_app")
-            customer_email = payload.get("customerEmail") or payload.get("customer_email") or payload.get("email")
-
-            # Validate source application matches MirrorLink
-            if source_app and source_app != SOURCE_APP_NAME:
-                return error_response("Source app mismatch.", 403)
-
-            is_success = (
-                event_type in ("PAYMENT_SUCCESS", "payment.captured", "payment.success")
-                or status in ("success", "paid", "captured")
-            )
-
-            if is_success and (order_id or customer_email):
-                query = {}
-                if order_id:
-                    query = {"subscription.order_id": order_id}
-                elif customer_email:
-                    query = {"email_id": customer_email.lower().strip()}
-
-                admin = administrators_collection.find_one(query)
-                if not admin and customer_email:
-                    admin = administrators_collection.find_one({"email_id": customer_email.lower().strip()})
-
-                if admin:
-                    activate_user_subscription(
-                        admin["_id"],
-                        order_id=order_id,
-                        payment_id=payment_id,
-                        metadata=payload
-                    )
-                    return Response({"status": "ok", "message": "Subscription updated successfully"})
-
-            return Response({"status": "ignored", "message": "Webhook received"})
-        except Exception as exc:
-            return error_response(f"Webhook processing error: {str(exc)}", 400)
-
-
-# Backward-compatible alias
-RazorpayWebhook = BigBurryWebhook
-
-
+        return Response(status=204)

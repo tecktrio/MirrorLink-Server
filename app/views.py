@@ -60,13 +60,10 @@ def plan_is_active(user):
     subscription = user.get('subscription', {})
     status = subscription.get('status')
     plan_id = subscription.get('plan_id')
-    # If explicitly active
-    if status == 'active' and plan_id:
+    if plan_id == 'mirrorlink-free-monthly':
         return True
-    # The 0 / month plan is free forever and always active for all registered accounts
-    if not plan_id or plan_id == 'mirrorlink-free-monthly':
-        return True
-    return False
+    end = subscription.get('current_end')
+    return bool(plan_id and status == 'active' and (not end or end > time.time()))
 
 
 def send_email_otp(email, purpose):
@@ -659,23 +656,13 @@ class Administrator(APIView):
                 "address_line_3": address_line_3,
                 "login_key": secrets.token_urlsafe(32),
                 "created_at": datetime.now(timezone.utc),
-                "subscription": {
-                    "plan_name": "ScreenPilot Free",
-                    "plan_id": "mirrorlink-free-monthly",
-                    "status": "active",
-                    "current_start": int(time.time()),
-                    "current_end": int(time.time()) + (3650 * 86400),
-                    "charge_at": None,
-                    "source_app": "mirrorlink",
-                    "order_id": "free_signup",
-                    "payment_id": "free_tier",
-                },
+
             }
             inserted = administrators_collection.insert_one(administrator_data)
             administrator_data['_id'] = inserted.inserted_id
             users_collection.delete_one({'email_id': email_id})
             users_collection.replace_one({'_id': inserted.inserted_id}, administrator_data, upsert=True)
-            return Response({'status_text': 'Registered Successfully', 'status_code': 200, 'login_key': administrator_data['login_key'], 'plan_active': True})
+            return Response({'status_text': 'Registered Successfully', 'status_code': 200, 'login_key': administrator_data['login_key'], 'plan_active': False})
 
         elif service == 'check_plan':
             user = get_administrator(request.data.get('login_key'))
@@ -1164,7 +1151,7 @@ class Administrator(APIView):
                 'limits': limits,
                 'mirrors_count': total_mirrors,
                 'max_mirrors': limits.get('max_mirrors', 1),
-                'limit_reached': total_mirrors >= limits.get('max_mirrors', 1)
+                'limit_reached': limits['max_mirrors'] is not None and total_mirrors >= limits['max_mirrors']
             })
 
         elif service == 'GetMySiteMirrors':
@@ -1192,7 +1179,8 @@ class Administrator(APIView):
             site_mirrors_count = len(MyMirrors_list)
             max_per_site = limits.get('mirrors_per_site', 1)
             max_total = limits.get('max_mirrors', 1)
-            limit_reached = (total_mirrors >= max_total) or (site_mirrors_count >= max_per_site)
+            limit_reached = ((max_total is not None and total_mirrors >= max_total)
+                             or (max_per_site is not None and site_mirrors_count >= max_per_site))
             return Response({
                 'status_text': 'Mirrors fetched Successfully',
                 'status_code': 200,
@@ -1238,7 +1226,7 @@ class Administrator(APIView):
                     'site_id': {'$in': [site_object_id, str(site_object_id)]}
                 })
                 limits = get_user_plan_limits(administrator)
-                if assigned_count + len(target_mirrors) > limits['mirrors_per_site']:
+                if limits['mirrors_per_site'] is not None and assigned_count + len(target_mirrors) > limits['mirrors_per_site']:
                     return Response({'status_text': f"This plan allows up to {limits['mirrors_per_site']} mirror{'s' if limits['mirrors_per_site'] > 1 else ''} per site.", 'status_code': 400}, status=400)
                 for mirror in target_mirrors:
                     mirror_collection.update_one({'_id': mirror['_id']}, {'$set': {'site_id': site_object_id}})
@@ -1564,7 +1552,7 @@ class Administrator(APIView):
                     'limits': limits,
                     'sites_count': len(MySites_list),
                     'max_sites': max_sites,
-                    'limit_reached': len(MySites_list) >= max_sites
+                    'limit_reached': max_sites is not None and len(MySites_list) >= max_sites
                 })
             return Response(status=200, data={'status_text': 'ok', 'data': [], 'limits': {'sites': 1}, 'limit_reached': False})
                       
@@ -2039,7 +2027,7 @@ class Administrator(APIView):
             if administrator:
                 administrator_id = administrator.get('_id')
                 limits = get_user_plan_limits(administrator)
-                if count_administrator_sites(administrator_id) >= limits['sites']:
+                if limits['sites'] is not None and count_administrator_sites(administrator_id) >= limits['sites']:
                     return Response({'status_code': 400, 'status_text': f"This plan allows up to {limits['sites']} site{'s' if limits['sites'] > 1 else ''}."}, status=400)
                 sites_collection.insert_one({
                     "site_name": site_name,
@@ -2117,7 +2105,7 @@ class Administrator(APIView):
             
             administrator_id = administrator.get('_id')
             limits = get_user_plan_limits(administrator)
-            if count_administrator_mirrors(administrator_id) >= limits['max_mirrors']:
+            if limits['max_mirrors'] is not None and count_administrator_mirrors(administrator_id) >= limits['max_mirrors']:
                 return Response({'status_code': 400, 'status_text': f"This plan allows up to {limits['max_mirrors']} mirror{'s' if limits['max_mirrors'] > 1 else ''}."}, status=400)
             mirror_name = request.data.get('mirror_name')
             if not isinstance(mirror_name, str) or not mirror_name.strip() or len(mirror_name.strip()) > 120:
@@ -2142,7 +2130,7 @@ class Administrator(APIView):
                 })
                 if not site:
                     return Response({'status_code': 400, 'status_text': 'Select a site belonging to your account.'}, status=400)
-                if mirror_collection.count_documents({
+                if limits['mirrors_per_site'] is not None and mirror_collection.count_documents({
                     'administrator_id': {'$in': administrator_ids(administrator_id)},
                     'site_id': {'$in': [site_obj_id, str(site_obj_id)]}
                 }) >= limits['mirrors_per_site']:
@@ -2268,7 +2256,7 @@ class Administrator(APIView):
             administrator = administrators_collection.find_one({"username": administrator_username})
             if administrator is not None:
                 limits = get_user_plan_limits(administrator)
-                if count_administrator_sites(administrator.get('_id')) >= limits['sites']:
+                if limits['sites'] is not None and count_administrator_sites(administrator.get('_id')) >= limits['sites']:
                     return Response({'status_code': 400, 'status_text': f"This plan allows up to {limits['sites']} site{'s' if limits['sites'] > 1 else ''}."}, status=400)
                 site_data = {
                     "site_name": site_name,
@@ -2616,9 +2604,9 @@ class Mirror(APIView):
                 site = sites_collection.find_one({'site_name': site_name, 'administrator_id': {'$in': [administrator.get("_id"), str(administrator.get("_id"))]}})
                 administrator_id = administrator.get('_id')
                 limits = get_user_plan_limits(administrator)
-                if count_administrator_mirrors(administrator_id) >= limits['max_mirrors']:
+                if limits['max_mirrors'] is not None and count_administrator_mirrors(administrator_id) >= limits['max_mirrors']:
                     return Response({'status_code': 400, 'status_text': f"This plan allows up to {limits['max_mirrors']} mirror{'s' if limits['max_mirrors'] > 1 else ''}."}, status=400)
-                if site and mirror_collection.count_documents({
+                if site and limits['mirrors_per_site'] is not None and mirror_collection.count_documents({
                     'administrator_id': {'$in': administrator_ids(administrator_id)},
                     'site_id': {'$in': [site.get('_id'), str(site.get('_id'))]}
                 }) >= limits['mirrors_per_site']:
