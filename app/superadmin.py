@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 
 from bson import ObjectId
@@ -518,10 +519,14 @@ class Superadmin(APIView):
             return Response({'status_code': 200, 'status_text': 'ok', 'data': plans})
 
         if service == 'SavePlan':
-            plan_id = str(request.data.get('plan_id') or '').strip()
             name = str(request.data.get('name') or '').strip()
-            if not plan_id or not name:
-                return Response({'status_code': 400, 'status_text': 'plan_id and name are required.'}, status=400)
+            if not name:
+                return Response({'status_code': 400, 'status_text': 'name is required.'}, status=400)
+            period = str(request.data.get('period') or 'monthly')
+            plan_id = str(request.data.get('plan_id') or '').strip()
+            if not plan_id:
+                slug = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-') or f'plan-{int(time.time())}'
+                plan_id = f'mirrorlink-{slug}-{period}'
 
             def _opt_int(v):
                 if v is None or v == '' or str(v).lower() == 'unlimited':

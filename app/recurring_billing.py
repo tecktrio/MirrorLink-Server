@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import time
@@ -15,6 +16,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import administrators_collection, users_collection
+
+logger = logging.getLogger(__name__)
 
 _PLAN_VARIABLES = {
     "mirrorlink-starter-monthly": "RAZORPAY_STARTER_PLAN_ID",
@@ -53,6 +56,7 @@ def _provider(method, path, **kwargs):
                 desc = err_body.get("error", {}).get("description") or err_body.get("error", {}).get("reason")
             except ValueError:
                 desc = None
+            logger.warning("Razorpay %s %s -> %s: %s", method, path, response.status_code, response.text[:400])
             print(f"[Razorpay] {method} {path} -> {response.status_code}: {response.text[:300]}", flush=True)
             msg = f"Razorpay error ({response.status_code}): {desc}" if desc else f"Could not reach Razorpay subscription services ({response.status_code})."
             raise RecurringBillingError(msg, 502)
@@ -60,6 +64,7 @@ def _provider(method, path, **kwargs):
     except RecurringBillingError:
         raise
     except (requests.RequestException, ValueError) as exc:
+        logger.warning("Razorpay %s %s exception: %s", method, path, exc)
         print(f"[Razorpay] {method} {path} exception: {exc}", flush=True)
         raise RecurringBillingError("Could not reach Razorpay subscription services.") from exc
 
