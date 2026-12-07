@@ -523,10 +523,20 @@ class Superadmin(APIView):
             if not name:
                 return Response({'status_code': 400, 'status_text': 'name is required.'}, status=400)
             period = str(request.data.get('period') or 'monthly')
+            raw_oid = str(request.data.get('_id') or '').strip()
             plan_id = str(request.data.get('plan_id') or '').strip()
+
+            existing = None
+            if raw_oid and ObjectId.is_valid(raw_oid):
+                existing = plans_collection.find_one({'_id': ObjectId(raw_oid)})
+            if not existing and plan_id:
+                existing = plans_collection.find_one({'plan_id': plan_id})
+            if existing:
+                plan_id = existing.get('plan_id') or plan_id
             if not plan_id:
                 slug = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-') or f'plan-{int(time.time())}'
                 plan_id = f'mirrorlink-{slug}-{period}'
+            existing = existing or {}
 
             def _opt_int(v):
                 if v is None or v == '' or str(v).lower() == 'unlimited':
@@ -544,8 +554,7 @@ class Superadmin(APIView):
             elif not isinstance(benefits, list):
                 benefits = []
 
-            existing = plans_collection.find_one({'plan_id': plan_id}) or {}
-            razorpay_plan_id = str(request.data.get('razorpay_plan_id') or '').strip()
+            razorpay_plan_id = str(request.data.get('razorpay_plan_id') or existing.get('razorpay_plan_id') or '').strip()
             currency = str(request.data.get('currency') or 'INR').upper()
             period = str(request.data.get('period') or 'monthly')
             interval = _safe_int(request.data.get('interval'), 1, 1, 12)
@@ -594,11 +603,14 @@ class Superadmin(APIView):
                 'is_active': request.data.get('is_active', True) is not False,
                 'updated_at': now,
             }
-            plans_collection.update_one(
-                {'plan_id': plan_id},
-                {'$set': doc, '$setOnInsert': {'created_at': now}},
-                upsert=True,
-            )
+            if existing.get('_id'):
+                plans_collection.update_one({'_id': existing['_id']}, {'$set': doc})
+            else:
+                plans_collection.update_one(
+                    {'plan_id': plan_id},
+                    {'$set': doc, '$setOnInsert': {'created_at': now}},
+                    upsert=True,
+                )
             resp = {'status_code': 200, 'status_text': 'Plan saved.', 'data': doc}
             if warning:
                 resp['warning'] = warning
