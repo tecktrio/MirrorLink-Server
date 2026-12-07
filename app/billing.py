@@ -56,7 +56,7 @@ STANDARD_PLAN = {
 BUSINESS_PLAN = {
     "plan_id": "mirrorlink-business-monthly",
     "name": "ScreenPilot Business",
-    "amount": 18900.00,  # in INR
+    "amount": 12000.00,  # in INR
     "currency": "INR",
     "period": "monthly",
     "interval": 1,
@@ -511,6 +511,8 @@ class Billing(APIView):
                     )
 
             current_plan = get_user_plan(admin) or get_current_plan()
+            if saved.get("razorpay_subscription_id") and saved.get("plan_id") == current_plan["plan_id"]:
+                current_plan = {**current_plan, "amount": saved.get("amount", current_plan["amount"])}
             inr_amount = float(current_plan.get("amount", 0))
             conversion = convert_inr_to_country(inr_amount, "IN", "India")
             all_plans = get_all_plans()

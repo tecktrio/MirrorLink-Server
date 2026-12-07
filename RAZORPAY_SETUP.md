@@ -6,7 +6,7 @@ Use Razorpay Subscriptions to authorize monthly recurring payments. The first bi
 | --- | ---: | ---: | ---: | ---: |
 | Starter | ₹1 | 100 | 1 | 1 |
 | Standard | ₹499 | 49,900 | 1 | 2 |
-| Business | ₹18,900 | 1,890,000 | Unlimited | Unlimited |
+| Business | ₹12,000 | 1,200,000 | Unlimited | Unlimited |
 
 ## Backend configuration
 
