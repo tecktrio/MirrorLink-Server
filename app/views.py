@@ -33,6 +33,7 @@ from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_a
 from .screen_pairing import claim_pairing, pairing_status, start_pairing
 from .qr_folders import PRIVATE_SERVICES, manage_folders, public_folder
 from .billing import PLAN, administrator_ids, count_administrator_mirrors, count_administrator_sites, get_user_plan_limits, get_user_plan
+from .thumbnails import create_and_store_thumbnail, ensure_content_thumbnail_async
 from s3_config import upload_file_to_s3, delete_file_from_s3, content_preview_url
 
 MENU_ARTWORK_VERSION = 2
@@ -188,8 +189,17 @@ def screen_library_contents(mirror, owner_id):
 
 
 def with_content_preview(item):
-    preview = content_preview_url(item.get('content_url'))
-    return {**item, 'preview_url': preview} if preview else item
+    result = dict(item)
+    preview = content_preview_url(result.get('content_url'))
+    if preview:
+        result['preview_url'] = preview
+    raw_thumb = result.get('thumbnail_url')
+    if raw_thumb:
+        signed_thumb = content_preview_url(raw_thumb)
+        result['thumbnail_url'] = signed_thumb or raw_thumb
+    else:
+        ensure_content_thumbnail_async(result)
+    return result
 
 
 def format_mirror_doc(mirror_doc):
@@ -1098,10 +1108,12 @@ class Administrator(APIView):
                     return Response({'status_code': 400, 'status_text': f"Your current plan allows up to {limits['contents_per_mirror']} contents per mirror. Please upgrade to Business for unlimited content."}, status=400)
 
             new_content_id = ObjectId()
+            thumb_url = create_and_store_thumbnail(new_content_id, file_path, content_format=file_extention)
             if not register_media(
                 content_id=new_content_id, owner_id=administrator_id, title=content_title,
                 description=content_description, url=content_url, extension=file_extention,
                 is_video=is_video, mirror=mirror, library_screen=library_screen,
+                thumbnail_url=thumb_url,
             ):
                 return Response({'status_text': 'The file was saved to the global library, but the screen is unavailable.', 'status_code': 404}, status=404)
 
@@ -2276,6 +2288,17 @@ class Administrator(APIView):
                         local_path = os.path.join('Contents', local_name)
                         if os.path.exists(local_path):
                             os.remove(local_path)
+                    except Exception:
+                        pass
+                if content and content.get('thumbnail_url'):
+                    try:
+                        delete_file_from_s3(content['thumbnail_url'])
+                    except Exception:
+                        pass
+                    try:
+                        local_thumb = os.path.join('Contents', 'thumbnails', f"{content['_id']}.jpg")
+                        if os.path.exists(local_thumb):
+                            os.remove(local_thumb)
                     except Exception:
                         pass
                 mirror_collection.update_many(owner_query, {'$pull': {'contents': content_object_id}})

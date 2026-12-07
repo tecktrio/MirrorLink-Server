@@ -2,6 +2,8 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 import mimetypes
+import threading
+import time
 import urllib.parse
 import boto3
 from botocore.config import Config
@@ -46,7 +48,12 @@ def object_url(key):
     return f"https://{domain}/{urllib.parse.quote(key)}"
 
 
-def content_preview_url(url):
+_presigned_cache = {}
+_presigned_cache_lock = threading.Lock()
+_PRESIGNED_TTL_SECONDS = 1800
+
+
+def content_preview_url(url, prefixes=('contents/', 'thumbnails/')):
     if not isinstance(url, str) or not AWS_STORAGE_BUCKET_NAME:
         return None
     parsed = urllib.parse.urlsplit(url)
@@ -57,17 +64,27 @@ def content_preview_url(url):
         AWS_S3_CUSTOM_DOMAIN,
     }
     key = urllib.parse.unquote(parsed.path.lstrip('/'))
-    if parsed.scheme != 'https' or not parsed.hostname or parsed.hostname not in domains or not key.startswith('contents/'):
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.hostname not in domains or not key.startswith(prefixes):
         return None
+    now = time.monotonic()
+    with _presigned_cache_lock:
+        cached = _presigned_cache.get(key)
+        if cached and cached[1] > now:
+            return cached[0]
     client = get_s3_client()
     if client is None:
         return None
-    return client.generate_presigned_url(
+    signed = client.generate_presigned_url(
         'get_object', Params={'Bucket': bucket, 'Key': key}, ExpiresIn=3600,
     )
+    with _presigned_cache_lock:
+        if len(_presigned_cache) > 4096:
+            _presigned_cache.clear()
+        _presigned_cache[key] = (signed, now + _PRESIGNED_TTL_SECONDS)
+    return signed
 
 
-def upload_file_to_s3(file_path, object_name=None, content_type=None):
+def upload_file_to_s3(file_path, object_name=None, content_type=None, cache_control=None):
     """
     Upload a local file to AWS S3 bucket and return its public URL.
     Returns None if S3 is not configured or upload fails.
@@ -91,6 +108,8 @@ def upload_file_to_s3(file_path, object_name=None, content_type=None):
     extra_args = {
         'ContentType': content_type
     }
+    if cache_control:
+        extra_args['CacheControl'] = cache_control
 
     try:
         print(f"[AWS S3] Uploading {file_path} to s3://{AWS_STORAGE_BUCKET_NAME}/{object_name}...")

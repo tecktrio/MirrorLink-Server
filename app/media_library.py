@@ -5,7 +5,7 @@ from .models import content_collection, mirror_collection
 
 
 def register_media(*, content_id, owner_id, title, description, url, extension,
-                   is_video, mirror=None, library_screen=None):
+                   is_video, mirror=None, library_screen=None, thumbnail_url=None):
     record = {
         'administrator_id': ObjectId(owner_id),
         'mirror_id': mirror['_id'] if mirror else None,
@@ -16,6 +16,8 @@ def register_media(*, content_id, owner_id, title, description, url, extension,
         'is_active': True,
         'order': len(mirror.get('contents', [])) + 1 if mirror else 1,
     }
+    if thumbnail_url:
+        record['thumbnail_url'] = thumbnail_url
     content_collection.update_one({'_id': content_id}, {'$setOnInsert': record}, upsert=True)
     if library_screen:
         result = mirror_collection.update_one(

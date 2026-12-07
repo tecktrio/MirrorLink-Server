@@ -14,6 +14,7 @@ from s3_config import AWS_STORAGE_BUCKET_NAME, get_s3_client, object_url
 from .billing import administrator_ids, get_user_plan_limits
 from .media_library import register_media
 from .models import content_collection, db, mirror_collection
+from .thumbnails import generate_thumbnail_with_timeout
 
 PART_SIZE = 16 * 1024 * 1024
 MAX_MEDIA_SIZE = 5000 * 1024 * 1024
@@ -214,7 +215,13 @@ def complete(client, session, administrator):
     ):
         raise UploadError('The file was saved to the global library, but the screen is unavailable.', 404)
     sessions.update_one({'_id': session['_id']}, {'$set': {'completed': True}})
-    return {'status_code': 200, 'content_id': str(session['content_id']), 'content_url': url}
+    thumb_url = generate_thumbnail_with_timeout(
+        session['content_id'], url, content_format=session['extension'], wait_seconds=4.0,
+    )
+    payload = {'status_code': 200, 'content_id': str(session['content_id']), 'content_url': url}
+    if thumb_url:
+        payload['thumbnail_url'] = thumb_url
+    return payload
 
 
 def media_upload(service, data, administrator):
