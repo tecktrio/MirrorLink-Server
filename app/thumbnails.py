@@ -42,7 +42,7 @@ def trusted_source(source):
     return not source.startswith('data:') and os.path.isfile(source)
 
 
-_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='thumb-gen')
+_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='thumb-gen')
 _pending_lock = threading.Lock()
 _pending_ids = set()
 _failed_until = {}
