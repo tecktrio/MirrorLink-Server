@@ -13,6 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from s3_config import delete_file_from_s3
+from .recurring_billing import RecurringBillingError, create_razorpay_plan, delete_razorpay_plan
 from .billing import (
     FREE_PLAN,
     PLANS,
@@ -151,17 +152,7 @@ def _all_db_plans():
     docs = list(plans_collection.find({}))
     if not docs:
         return [dict(p) for p in (*PLANS, FREE_PLAN)]
-    seen = set()
-    result = []
-    for doc in docs:
-        item = serialize_doc(dict(doc))
-        pid = item.get('plan_id')
-        if pid:
-            seen.add(pid)
-        result.append(item)
-    for fallback in (FREE_PLAN, *PLANS):
-        if fallback['plan_id'] not in seen:
-            result.append(dict(fallback))
+    result = [serialize_doc(dict(doc)) for doc in docs]
     return sorted(result, key=lambda p: float(p.get('amount') or 0))
 
 
@@ -548,22 +539,52 @@ class Superadmin(APIView):
             elif not isinstance(benefits, list):
                 benefits = []
 
+            existing = plans_collection.find_one({'plan_id': plan_id}) or {}
             razorpay_plan_id = str(request.data.get('razorpay_plan_id') or '').strip()
+            currency = str(request.data.get('currency') or 'INR').upper()
+            period = str(request.data.get('period') or 'monthly')
+            interval = _safe_int(request.data.get('interval'), 1, 1, 12)
+            description = str(request.data.get('description') or '')
+            warning = ''
+
+            pricing_changed = (
+                float(existing.get('amount') or 0) != round(amount, 2)
+                or str(existing.get('currency') or 'INR').upper() != currency
+                or str(existing.get('period') or 'monthly') != period
+                or int(existing.get('interval') or 1) != interval
+            )
+            explicit_unchanged = razorpay_plan_id and razorpay_plan_id == str(existing.get('razorpay_plan_id') or '')
+            should_create_razorpay = round(amount, 2) > 0 and (not razorpay_plan_id or (existing and pricing_changed and explicit_unchanged))
+
+            if should_create_razorpay:
+                try:
+                    razorpay_plan_id = create_razorpay_plan({
+                        'plan_id': plan_id,
+                        'name': name,
+                        'amount': round(amount, 2),
+                        'currency': currency,
+                        'period': period,
+                        'interval': interval,
+                        'description': description,
+                    })
+                except RecurringBillingError as exc:
+                    warning = f'Saved locally, but Razorpay plan sync skipped: {exc}'
+
             now = int(time.time())
             doc = {
                 'plan_id': plan_id,
                 'name': name,
                 'amount': round(amount, 2),
-                'currency': str(request.data.get('currency') or 'INR').upper(),
-                'period': str(request.data.get('period') or 'monthly'),
-                'interval': _safe_int(request.data.get('interval'), 1, 1, 12),
+                'currency': currency,
+                'period': period,
+                'interval': interval,
                 'razorpay_plan_id': razorpay_plan_id,
                 'sites': _opt_int(request.data.get('sites')),
                 'mirrors_per_site': _opt_int(request.data.get('mirrors_per_site')),
                 'max_mirrors': _opt_int(request.data.get('max_mirrors')),
                 'contents_per_mirror': _opt_int(request.data.get('contents_per_mirror')),
                 'total_contents': _opt_int(request.data.get('total_contents')),
-                'description': str(request.data.get('description') or ''),
+                'description': description,
                 'benefits': benefits,
                 'is_active': request.data.get('is_active', True) is not False,
                 'updated_at': now,
@@ -573,16 +594,34 @@ class Superadmin(APIView):
                 {'$set': doc, '$setOnInsert': {'created_at': now}},
                 upsert=True,
             )
-            return Response({'status_code': 200, 'status_text': 'Plan saved.', 'data': doc})
+            resp = {'status_code': 200, 'status_text': 'Plan saved.', 'data': doc}
+            if warning:
+                resp['warning'] = warning
+            return Response(resp)
 
         if service == 'DeletePlan':
             plan_id = str(request.data.get('plan_id') or '').strip()
             if not plan_id:
                 return Response({'status_code': 400, 'status_text': 'plan_id is required.'}, status=400)
-            result = plans_collection.delete_one({'plan_id': plan_id})
-            if not result.deleted_count:
+            query = {'$or': [{'plan_id': plan_id}, *([{'_id': ObjectId(plan_id)}] if ObjectId.is_valid(plan_id) else [])]}
+            existing = plans_collection.find_one(query)
+            if not existing:
                 return Response({'status_code': 404, 'status_text': 'Plan not found.'}, status=404)
-            return Response({'status_code': 200, 'status_text': 'Plan deleted.'})
+            warning = ''
+            rzp_plan_id = str(existing.get('razorpay_plan_id') or '').strip()
+            if rzp_plan_id:
+                try:
+                    delete_razorpay_plan(rzp_plan_id)
+                except RecurringBillingError:
+                    warning = (
+                        f'Deleted "{existing.get("name") or plan_id}" from database. '
+                        f'Note: Razorpay does not support deleting plans via API ({rzp_plan_id} remains inactive in Razorpay).'
+                    )
+            plans_collection.delete_one({'_id': existing['_id']})
+            resp = {'status_code': 200, 'status_text': 'Plan deleted.'}
+            if warning:
+                resp['warning'] = warning
+            return Response(resp)
 
         if service == 'ListSubscriptions':
             status_filter = str(request.data.get('status_filter') or 'all').strip().lower()

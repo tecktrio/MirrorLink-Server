@@ -115,6 +115,40 @@ def refresh_subscription(admin):
     return subscription
 
 
+def create_razorpay_plan(plan):
+    """Create a Razorpay subscription plan (Razorpay plans are immutable, so price/cycle edits create a new plan)."""
+    amount = float(plan.get("amount") or 0)
+    if amount <= 0:
+        return ""
+    period = str(plan.get("period") or "monthly").lower()
+    if period not in {"daily", "weekly", "monthly", "yearly"}:
+        period = "monthly"
+    interval = max(1, int(plan.get("interval") or 1))
+    currency = str(plan.get("currency") or "INR").upper()
+    amount_subunits = int(round(Decimal(str(amount)) * 100))
+    created = _provider("POST", "plans", json={
+        "period": period,
+        "interval": interval,
+        "item": {
+            "name": str(plan.get("name") or plan.get("plan_id") or "ScreenPilot Plan")[:255],
+            "amount": amount_subunits,
+            "currency": currency,
+            "description": str(plan.get("description") or "")[:500],
+        },
+        "notes": {"screenpilot_plan_id": str(plan.get("plan_id") or "")},
+    })
+    return str(created.get("id") or "")
+
+
+def delete_razorpay_plan(razorpay_plan_id):
+    """Attempt to delete a plan on Razorpay (Razorpay plans are immutable and cannot be deleted via API)."""
+    pid = str(razorpay_plan_id or "").strip()
+    if not pid or not re.fullmatch(r"plan_[A-Za-z0-9]+", pid):
+        return False
+    _provider("DELETE", f"plans/{pid}")
+    return True
+
+
 def start_checkout(admin, plan):
     provider_plan_id = _configured_plan(plan)
     if not os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip() or not re.fullmatch(r"plan_[A-Za-z0-9]+", provider_plan_id):

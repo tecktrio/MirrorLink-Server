@@ -82,16 +82,17 @@ PLANS = [STARTER_PLAN, STANDARD_PLAN, BUSINESS_PLAN]
 # Backward compatibility alias
 PLAN = BUSINESS_PLAN
 
-for p in PLANS:
-    try:
+try:
+    if plans_collection.count_documents({}) == 0:
         now = int(time.time())
-        plans_collection.update_one(
-            {"plan_id": p["plan_id"]},
-            {"$setOnInsert": {**p, "created_at": now, "updated_at": now}},
-            upsert=True
-        )
-    except Exception as exc:
-        print(f"[Billing] Error upserting plan {p['plan_id']}: {exc}", flush=True)
+        for p in PLANS:
+            plans_collection.update_one(
+                {"plan_id": p["plan_id"]},
+                {"$setOnInsert": {**p, "created_at": now, "updated_at": now}},
+                upsert=True
+            )
+except Exception as exc:
+    print(f"[Billing] Error seeding default plans: {exc}", flush=True)
 
 # Supported Country Database with standard currency ISO and display symbol
 COUNTRY_CATALOG = [
