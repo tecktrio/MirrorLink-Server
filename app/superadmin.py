@@ -1,0 +1,623 @@
+"""Superadmin API for multi-tenant management, screens, contents, plans, and subscription tracking."""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import time
+
+from bson import ObjectId
+from django.conf import settings
+from django.contrib.auth.hashers import check_password
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from s3_config import delete_file_from_s3
+from .billing import (
+    FREE_PLAN,
+    PLANS,
+    administrator_ids,
+    get_plan_by_id,
+    get_user_plan,
+)
+from .models import (
+    administrators_collection,
+    content_collection,
+    menus_collection,
+    mirror_collection,
+    plans_collection,
+    sites_collection,
+    users_collection,
+)
+from .playlist_content import MENU_ARTWORK_FIELDS, menu_as_content
+from .views import format_mirror_doc, serialize_doc, with_content_preview
+
+TOKEN_TTL_SECONDS = 86400  # 24 hours
+
+
+def _signing_secret():
+    return (os.environ.get('SUPERADMIN_SECRET') or settings.SECRET_KEY or 'mirrorlink-superadmin').encode('utf-8')
+
+
+def _sign_token(payload):
+    body = base64.urlsafe_b64encode(json.dumps(payload, separators=(',', ':')).encode('utf-8')).decode('ascii').rstrip('=')
+    sig = hmac.new(_signing_secret(), body.encode('utf-8'), hashlib.sha256).hexdigest()
+    return f'{body}.{sig}'
+
+
+def _verify_token(token):
+    if not isinstance(token, str) or '.' not in token:
+        return None
+    body, sig = token.rsplit('.', 1)
+    expected = hmac.new(_signing_secret(), body.encode('utf-8'), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        padded = body + '=' * (-len(body) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode('ascii')).decode('utf-8'))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get('exp', 0) < time.time():
+        return None
+    return payload
+
+
+def _authenticate_credentials(email, password):
+    email_norm = str(email or '').strip().lower()
+    raw_password = str(password or '')
+    if not email_norm or not raw_password:
+        return None
+
+    env_email = (os.environ.get('SUPERADMIN_EMAIL') or 'admin').strip().lower()
+    env_password = os.environ.get('SUPERADMIN_PASSWORD') or 'admin'
+    if email_norm == env_email and hmac.compare_digest(raw_password, env_password):
+        return {'email': env_email, 'name': os.environ.get('SUPERADMIN_NAME', 'Superadmin'), 'role': 'superadmin'}
+
+    admin = administrators_collection.find_one({
+        'is_superadmin': True,
+        '$or': [{'email': email_norm}, {'username': email_norm}],
+    })
+    if admin and check_password(raw_password, admin.get('password_hash', '')):
+        return {
+            'id': str(admin['_id']),
+            'email': admin.get('email') or admin.get('username') or email_norm,
+            'name': admin.get('full_name') or admin.get('username') or 'Superadmin',
+            'role': 'superadmin',
+        }
+    return None
+
+
+def _get_superadmin(request):
+    auth_header = request.META.get('HTTP_AUTHORIZATION', '')
+    token = ''
+    if auth_header.startswith('Bearer '):
+        token = auth_header[7:].strip()
+    if not token:
+        token = request.data.get('token') or ''
+    return _verify_token(token)
+
+
+def _safe_int(val, default, minimum=1, maximum=100):
+    try:
+        parsed = int(val)
+        return max(minimum, min(maximum, parsed))
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_tenant(admin_doc):
+    sub = dict(admin_doc.get('subscription') or {})
+    plan = get_user_plan(admin_doc) or FREE_PLAN
+    return {
+        '_id': str(admin_doc['_id']),
+        'username': admin_doc.get('username') or '',
+        'email': admin_doc.get('email') or '',
+        'full_name': admin_doc.get('full_name') or admin_doc.get('name') or admin_doc.get('username') or '',
+        'phone': admin_doc.get('phone') or '',
+        'is_superadmin': bool(admin_doc.get('is_superadmin')),
+        'created_at': admin_doc.get('created_at'),
+        'subscription': serialize_doc(sub),
+        'plan': {
+            'plan_id': plan.get('plan_id'),
+            'name': plan.get('name'),
+            'amount': plan.get('amount', 0),
+            'currency': plan.get('currency', 'INR'),
+            'period': plan.get('period', 'monthly'),
+        },
+        'subscription_status': sub.get('status') or ('active' if plan.get('amount', 0) > 0 else 'free'),
+    }
+
+
+def _tenant_lookup_map():
+    mapping = {}
+    for admin in administrators_collection.find({}, {'username': 1, 'email': 1, 'full_name': 1, 'name': 1}):
+        info = {
+            '_id': str(admin['_id']),
+            'name': admin.get('full_name') or admin.get('name') or admin.get('username') or admin.get('email') or 'Unknown',
+            'email': admin.get('email') or admin.get('username') or '',
+        }
+        mapping[str(admin['_id'])] = info
+    return mapping
+
+
+def _site_lookup_map():
+    mapping = {}
+    for site in sites_collection.find({}, {'site_name': 1}):
+        mapping[str(site['_id'])] = site.get('site_name') or 'Unnamed Site'
+    return mapping
+
+
+def _all_db_plans():
+    docs = list(plans_collection.find({}))
+    if not docs:
+        return [dict(p) for p in (*PLANS, FREE_PLAN)]
+    seen = set()
+    result = []
+    for doc in docs:
+        item = serialize_doc(dict(doc))
+        pid = item.get('plan_id')
+        if pid:
+            seen.add(pid)
+        result.append(item)
+    for fallback in PLANS:
+        if fallback['plan_id'] not in seen:
+            result.append(dict(fallback))
+    return sorted(result, key=lambda p: float(p.get('amount') or 0))
+
+
+class Superadmin(APIView):
+    def post(self, request):
+        service = request.data.get('service')
+
+        if service == 'login':
+            admin = _authenticate_credentials(request.data.get('email'), request.data.get('password'))
+            if not admin:
+                return Response({'status_code': 401, 'status_text': 'Invalid superadmin credentials.'}, status=401)
+            payload = {**admin, 'exp': int(time.time()) + TOKEN_TTL_SECONDS}
+            return Response({
+                'status_code': 200,
+                'status_text': 'ok',
+                'token': _sign_token(payload),
+                'admin': admin,
+            })
+
+        session = _get_superadmin(request)
+        if not session:
+            return Response({'status_code': 401, 'status_text': 'Superadmin authentication required.'}, status=401)
+
+        if service == 'VerifySession':
+            return Response({'status_code': 200, 'status_text': 'ok', 'admin': session})
+
+        if service == 'GetDashboardOverview':
+            admins = list(administrators_collection.find({}))
+            mirrors = list(mirror_collection.find({}))
+            sites_count = sites_collection.count_documents({})
+            contents_count = content_collection.count_documents({})
+            menus_count = menus_collection.count_documents({})
+
+            now = time.time()
+            online_screens = 0
+            active_screens = 0
+            for m in mirrors:
+                formatted = format_mirror_doc(m)
+                if formatted.get('is_active'):
+                    active_screens += 1
+                if formatted.get('is_online'):
+                    online_screens += 1
+
+            active_paid_subs = 0
+            estimated_mrr_inr = 0.0
+            plan_breakdown = {}
+            tenant_rows = []
+            for a in admins:
+                t = _sanitize_tenant(a)
+                pid = t['plan']['plan_id'] or 'unknown'
+                pname = t['plan']['name'] or pid
+                if pid not in plan_breakdown:
+                    plan_breakdown[pid] = {'plan_id': pid, 'name': pname, 'count': 0, 'amount': t['plan']['amount']}
+                plan_breakdown[pid]['count'] += 1
+
+                sub = a.get('subscription') or {}
+                sub_active = sub.get('status') == 'active' and (not sub.get('current_end') or sub['current_end'] > now)
+                if sub_active and float(t['plan']['amount'] or 0) > 0:
+                    active_paid_subs += 1
+                    estimated_mrr_inr += float(t['plan']['amount'] or 0)
+                tenant_rows.append(t)
+
+            tenant_rows.sort(key=lambda x: str(x.get('created_at') or x['_id']), reverse=True)
+            return Response({
+                'status_code': 200,
+                'status_text': 'ok',
+                'metrics': {
+                    'total_tenants': len(admins),
+                    'active_paid_subscriptions': active_paid_subs,
+                    'estimated_mrr_inr': round(estimated_mrr_inr, 2),
+                    'total_sites': sites_count,
+                    'total_screens': len(mirrors),
+                    'active_screens': active_screens,
+                    'online_screens': online_screens,
+                    'total_contents': contents_count,
+                    'total_menus': menus_count,
+                },
+                'plan_breakdown': list(plan_breakdown.values()),
+                'recent_tenants': tenant_rows[:6],
+            })
+
+        if service == 'ListTenants':
+            search = str(request.data.get('search') or '').strip().lower()
+            plan_filter = str(request.data.get('plan_filter') or 'all').strip()
+            status_filter = str(request.data.get('status_filter') or 'all').strip().lower()
+            page = _safe_int(request.data.get('page'), 1, 1, 10000)
+            limit = _safe_int(request.data.get('limit'), 25, 1, 200)
+
+            sites_by_owner = {}
+            for s in sites_collection.find({}, {'administrator_id': 1}):
+                oid = str(s.get('administrator_id') or '')
+                sites_by_owner[oid] = sites_by_owner.get(oid, 0) + 1
+
+            screens_by_owner = {}
+            online_by_owner = {}
+            for m in mirror_collection.find({}, {'administrator_id': 1, 'is_active': 1, 'status': 1, 'last_active_timestamp': 1}):
+                oid = str(m.get('administrator_id') or '')
+                screens_by_owner[oid] = screens_by_owner.get(oid, 0) + 1
+                if format_mirror_doc(m).get('is_online'):
+                    online_by_owner[oid] = online_by_owner.get(oid, 0) + 1
+
+            contents_by_owner = {}
+            for c in content_collection.find({}, {'administrator_id': 1}):
+                oid = str(c.get('administrator_id') or '')
+                contents_by_owner[oid] = contents_by_owner.get(oid, 0) + 1
+
+            menus_by_owner = {}
+            for mn in menus_collection.find({}, {'administrator_id': 1}):
+                oid = str(mn.get('administrator_id') or '')
+                menus_by_owner[oid] = menus_by_owner.get(oid, 0) + 1
+
+            items = []
+            for admin in administrators_collection.find({}).sort('_id', -1):
+                t = _sanitize_tenant(admin)
+                oid = t['_id']
+                t['sites_count'] = sites_by_owner.get(oid, 0)
+                t['screens_count'] = screens_by_owner.get(oid, 0)
+                t['online_screens_count'] = online_by_owner.get(oid, 0)
+                t['contents_count'] = contents_by_owner.get(oid, 0)
+                t['menus_count'] = menus_by_owner.get(oid, 0)
+
+                if search:
+                    haystack = f"{t['full_name']} {t['username']} {t['email']} {t['phone']} {oid}".lower()
+                    if search not in haystack:
+                        continue
+                if plan_filter != 'all' and t['plan']['plan_id'] != plan_filter:
+                    continue
+                if status_filter != 'all' and str(t['subscription_status']).lower() != status_filter:
+                    continue
+                items.append(t)
+
+            total = len(items)
+            start = (page - 1) * limit
+            return Response({
+                'status_code': 200,
+                'status_text': 'ok',
+                'total': total,
+                'page': page,
+                'limit': limit,
+                'data': items[start:start + limit],
+            })
+
+        if service == 'GetTenantDetails':
+            tenant_id = request.data.get('tenant_id')
+            if not tenant_id or not ObjectId.is_valid(str(tenant_id)):
+                return Response({'status_code': 400, 'status_text': 'Valid tenant_id is required.'}, status=400)
+            admin = administrators_collection.find_one({'_id': ObjectId(str(tenant_id))})
+            if not admin:
+                return Response({'status_code': 404, 'status_text': 'Tenant not found.'}, status=404)
+
+            owner_ids = administrator_ids(admin['_id'])
+            site_map = _site_lookup_map()
+            sites = [serialize_doc(s) for s in sites_collection.find({'administrator_id': {'$in': owner_ids}}).sort('_id', -1)]
+            screens = []
+            for m in mirror_collection.find({'administrator_id': {'$in': owner_ids}}).sort('_id', -1):
+                fm = format_mirror_doc(m)
+                fm['site_name'] = site_map.get(str(m.get('site_id') or ''), 'Unassigned')
+                screens.append(fm)
+
+            contents = [
+                serialize_doc(with_content_preview(c))
+                for c in content_collection.find({'administrator_id': {'$in': owner_ids}}).sort('_id', -1)
+            ]
+            menus = []
+            for mn in menus_collection.find({'administrator_id': {'$in': owner_ids}}, MENU_ARTWORK_FIELDS).sort('_id', -1):
+                entry = menu_as_content(mn)
+                if entry:
+                    menus.append(serialize_doc(entry))
+
+            return Response({
+                'status_code': 200,
+                'status_text': 'ok',
+                'tenant': _sanitize_tenant(admin),
+                'sites': sites,
+                'screens': screens,
+                'contents': contents,
+                'menus': menus,
+            })
+
+        if service == 'UpdateTenantSubscription':
+            tenant_id = request.data.get('tenant_id')
+            plan_id = request.data.get('plan_id')
+            status = str(request.data.get('status') or 'active').strip().lower()
+            duration_days = _safe_int(request.data.get('duration_days'), 30, 1, 3650)
+
+            if not tenant_id or not ObjectId.is_valid(str(tenant_id)):
+                return Response({'status_code': 400, 'status_text': 'Valid tenant_id is required.'}, status=400)
+            admin = administrators_collection.find_one({'_id': ObjectId(str(tenant_id))})
+            if not admin:
+                return Response({'status_code': 404, 'status_text': 'Tenant not found.'}, status=404)
+
+            plan = get_plan_by_id(plan_id)
+            if not plan:
+                return Response({'status_code': 404, 'status_text': 'Plan not found.'}, status=404)
+
+            now = int(time.time())
+            existing_sub = dict(admin.get('subscription') or {})
+            updated_sub = {
+                **existing_sub,
+                'plan_id': plan['plan_id'],
+                'plan_name': plan['name'],
+                'status': status,
+                'current_start': now,
+                'current_end': now + (duration_days * 86400) if status == 'active' else now,
+                'updated_by_superadmin': session.get('email'),
+                'updated_at': now,
+            }
+            administrators_collection.update_one({'_id': admin['_id']}, {'$set': {'subscription': updated_sub}})
+            users_collection.update_one({'_id': admin['_id']}, {'$set': {'subscription': updated_sub}}, upsert=True)
+            refreshed = administrators_collection.find_one({'_id': admin['_id']})
+            return Response({'status_code': 200, 'status_text': 'Subscription updated.', 'tenant': _sanitize_tenant(refreshed)})
+
+        if service == 'ListAllScreens':
+            search = str(request.data.get('search') or '').strip().lower()
+            status_filter = str(request.data.get('status_filter') or 'all').strip().lower()
+            tenant_id = str(request.data.get('tenant_id') or '').strip()
+            page = _safe_int(request.data.get('page'), 1, 1, 10000)
+            limit = _safe_int(request.data.get('limit'), 30, 1, 200)
+
+            tenants = _tenant_lookup_map()
+            sites = _site_lookup_map()
+            items = []
+            for m in mirror_collection.find({}).sort('_id', -1):
+                fm = format_mirror_doc(m)
+                owner_id = str(m.get('administrator_id') or '')
+                if tenant_id and owner_id != tenant_id:
+                    continue
+                owner = tenants.get(owner_id, {'name': 'Unknown', 'email': ''})
+                fm['tenant_id'] = owner_id
+                fm['tenant_name'] = owner['name']
+                fm['tenant_email'] = owner['email']
+                fm['site_name'] = sites.get(str(m.get('site_id') or ''), 'Unassigned')
+                fm['contents_count'] = len(m.get('contents') or [])
+                fm['timeslots_count'] = len(m.get('timeslots') or [])
+
+                if status_filter == 'online' and not fm.get('is_online'):
+                    continue
+                if status_filter == 'active' and not fm.get('is_active'):
+                    continue
+                if status_filter == 'inactive' and fm.get('is_active'):
+                    continue
+                if search:
+                    haystack = f"{fm.get('mirror_name', '')} {fm.get('_id', '')} {fm['tenant_name']} {fm['tenant_email']} {fm['site_name']}".lower()
+                    if search not in haystack:
+                        continue
+                items.append(fm)
+
+            total = len(items)
+            start = (page - 1) * limit
+            return Response({
+                'status_code': 200,
+                'status_text': 'ok',
+                'total': total,
+                'page': page,
+                'limit': limit,
+                'data': items[start:start + limit],
+            })
+
+        if service == 'ToggleScreenStatus':
+            mirror_id = request.data.get('mirror_id')
+            if not mirror_id or not ObjectId.is_valid(str(mirror_id)):
+                return Response({'status_code': 400, 'status_text': 'Valid mirror_id is required.'}, status=400)
+            is_active = bool(request.data.get('is_active'))
+            result = mirror_collection.update_one(
+                {'_id': ObjectId(str(mirror_id))},
+                {'$set': {'is_active': is_active, 'status': 'active' if is_active else 'inactive'}},
+            )
+            if not result.matched_count:
+                return Response({'status_code': 404, 'status_text': 'Screen not found.'}, status=404)
+            return Response({'status_code': 200, 'status_text': 'ok', 'is_active': is_active})
+
+        if service == 'ListAllContents':
+            search = str(request.data.get('search') or '').strip().lower()
+            format_filter = str(request.data.get('format_filter') or 'all').strip().lower()
+            tenant_id = str(request.data.get('tenant_id') or '').strip()
+            page = _safe_int(request.data.get('page'), 1, 1, 10000)
+            limit = _safe_int(request.data.get('limit'), 36, 1, 200)
+
+            tenants = _tenant_lookup_map()
+            items = []
+            for c in content_collection.find({}).sort('_id', -1):
+                owner_id = str(c.get('administrator_id') or '')
+                if tenant_id and owner_id != tenant_id:
+                    continue
+                fmt = str(c.get('content_format') or '').lower()
+                is_vid = fmt in {'mp4', 'mov', 'webm', 'm4v', 'avi', 'mkv', 'ogg', 'ogv'} or 'video' in fmt
+                if format_filter == 'videos' and not is_vid:
+                    continue
+                if format_filter == 'images' and (is_vid or fmt == 'menu'):
+                    continue
+                if format_filter == 'menus':
+                    continue
+
+                owner = tenants.get(owner_id, {'name': 'Unknown', 'email': ''})
+                title = str(c.get('content_title') or '')
+                if search:
+                    haystack = f"{title} {fmt} {owner['name']} {owner['email']}".lower()
+                    if search not in haystack:
+                        continue
+                doc = serialize_doc(with_content_preview(c))
+                doc['tenant_id'] = owner_id
+                doc['tenant_name'] = owner['name']
+                doc['tenant_email'] = owner['email']
+                items.append(doc)
+
+            if format_filter in ('all', 'menus'):
+                for mn in menus_collection.find({}, MENU_ARTWORK_FIELDS).sort('_id', -1):
+                    owner_id = str(mn.get('administrator_id') or '')
+                    if tenant_id and owner_id != tenant_id:
+                        continue
+                    entry = menu_as_content(mn)
+                    if not entry:
+                        continue
+                    owner = tenants.get(owner_id, {'name': 'Unknown', 'email': ''})
+                    if search:
+                        haystack = f"{entry.get('content_title', '')} menu {owner['name']} {owner['email']}".lower()
+                        if search not in haystack:
+                            continue
+                    doc = serialize_doc(entry)
+                    doc['tenant_id'] = owner_id
+                    doc['tenant_name'] = owner['name']
+                    doc['tenant_email'] = owner['email']
+                    items.append(doc)
+
+            total = len(items)
+            start = (page - 1) * limit
+            return Response({
+                'status_code': 200,
+                'status_text': 'ok',
+                'total': total,
+                'page': page,
+                'limit': limit,
+                'data': items[start:start + limit],
+            })
+
+        if service == 'DeleteContentAsSuperadmin':
+            content_id = request.data.get('content_id')
+            if not content_id or not ObjectId.is_valid(str(content_id)):
+                return Response({'status_code': 400, 'status_text': 'Valid content_id is required.'}, status=400)
+            oid = ObjectId(str(content_id))
+            content = content_collection.find_one({'_id': oid})
+            if not content:
+                return Response({'status_code': 404, 'status_text': 'Content not found.'}, status=404)
+            for field in ('content_url', 'thumbnail_url'):
+                if content.get(field):
+                    try:
+                        delete_file_from_s3(content[field])
+                    except Exception:
+                        pass
+            mirror_collection.update_many({}, {'$pull': {'contents': oid, 'library_contents': str(oid)}})
+            content_collection.delete_one({'_id': oid})
+            return Response({'status_code': 200, 'status_text': 'Content deleted.'})
+
+        if service == 'ListPlans':
+            plans = _all_db_plans()
+            counts = {}
+            for admin in administrators_collection.find({}, {'subscription': 1}):
+                pid = (get_user_plan(admin) or FREE_PLAN).get('plan_id')
+                if pid:
+                    counts[pid] = counts.get(pid, 0) + 1
+            for p in plans:
+                p['subscribers_count'] = counts.get(p.get('plan_id'), 0)
+            return Response({'status_code': 200, 'status_text': 'ok', 'data': plans})
+
+        if service == 'SavePlan':
+            plan_id = str(request.data.get('plan_id') or '').strip()
+            name = str(request.data.get('name') or '').strip()
+            if not plan_id or not name:
+                return Response({'status_code': 400, 'status_text': 'plan_id and name are required.'}, status=400)
+
+            def _opt_int(v):
+                if v is None or v == '' or str(v).lower() == 'unlimited':
+                    return None
+                return int(v)
+
+            try:
+                amount = float(request.data.get('amount', 0))
+            except (TypeError, ValueError):
+                return Response({'status_code': 400, 'status_text': 'Invalid amount.'}, status=400)
+
+            benefits = request.data.get('benefits')
+            if isinstance(benefits, str):
+                benefits = [b.strip() for b in benefits.splitlines() if b.strip()]
+            elif not isinstance(benefits, list):
+                benefits = []
+
+            now = int(time.time())
+            doc = {
+                'plan_id': plan_id,
+                'name': name,
+                'amount': round(amount, 2),
+                'currency': str(request.data.get('currency') or 'INR').upper(),
+                'period': str(request.data.get('period') or 'monthly'),
+                'interval': _safe_int(request.data.get('interval'), 1, 1, 12),
+                'sites': _opt_int(request.data.get('sites')),
+                'mirrors_per_site': _opt_int(request.data.get('mirrors_per_site')),
+                'max_mirrors': _opt_int(request.data.get('max_mirrors')),
+                'contents_per_mirror': _opt_int(request.data.get('contents_per_mirror')),
+                'total_contents': _opt_int(request.data.get('total_contents')),
+                'description': str(request.data.get('description') or ''),
+                'benefits': benefits,
+                'is_active': request.data.get('is_active', True) is not False,
+                'updated_at': now,
+            }
+            plans_collection.update_one(
+                {'plan_id': plan_id},
+                {'$set': doc, '$setOnInsert': {'created_at': now}},
+                upsert=True,
+            )
+            return Response({'status_code': 200, 'status_text': 'Plan saved.', 'data': doc})
+
+        if service == 'DeletePlan':
+            plan_id = str(request.data.get('plan_id') or '').strip()
+            if not plan_id:
+                return Response({'status_code': 400, 'status_text': 'plan_id is required.'}, status=400)
+            result = plans_collection.delete_one({'plan_id': plan_id})
+            if not result.deleted_count:
+                return Response({'status_code': 404, 'status_text': 'Plan not found.'}, status=404)
+            return Response({'status_code': 200, 'status_text': 'Plan deleted.'})
+
+        if service == 'ListSubscriptions':
+            status_filter = str(request.data.get('status_filter') or 'all').strip().lower()
+            plan_filter = str(request.data.get('plan_filter') or 'all').strip()
+            search = str(request.data.get('search') or '').strip().lower()
+
+            rows = []
+            for admin in administrators_collection.find({}).sort('_id', -1):
+                t = _sanitize_tenant(admin)
+                sub = t['subscription']
+                if status_filter != 'all' and str(t['subscription_status']).lower() != status_filter:
+                    continue
+                if plan_filter != 'all' and t['plan']['plan_id'] != plan_filter:
+                    continue
+                if search:
+                    haystack = f"{t['full_name']} {t['email']} {sub.get('razorpay_subscription_id', '')} {t['plan']['name']}".lower()
+                    if search not in haystack:
+                        continue
+                rows.append({
+                    'tenant_id': t['_id'],
+                    'tenant_name': t['full_name'],
+                    'tenant_email': t['email'],
+                    'plan_id': t['plan']['plan_id'],
+                    'plan_name': t['plan']['name'],
+                    'amount': t['plan']['amount'],
+                    'currency': t['plan']['currency'],
+                    'status': t['subscription_status'],
+                    'provider_status': sub.get('provider_status') or '',
+                    'razorpay_subscription_id': sub.get('razorpay_subscription_id') or '',
+                    'current_start': sub.get('current_start'),
+                    'current_end': sub.get('current_end'),
+                    'charge_at': sub.get('charge_at'),
+                    'paid_count': sub.get('paid_count', 0),
+                    'total_count': sub.get('total_count'),
+                    'cancel_at_cycle_end': bool(sub.get('cancel_at_cycle_end')),
+                })
+
+            return Response({'status_code': 200, 'status_text': 'ok', 'total': len(rows), 'data': rows})
+
+        return Response({'status_code': 400, 'status_text': f'Unknown superadmin service: {service}'}, status=400)

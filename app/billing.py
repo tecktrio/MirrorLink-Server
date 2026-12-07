@@ -293,12 +293,9 @@ def get_current_plan():
 
 
 def get_plan_by_id(plan_id):
-    """Retrieve plan by id or name from memory or DB."""
+    """Retrieve plan by id or name from DB first, then memory."""
     if not plan_id:
         return None
-    for p in (*PLANS, FREE_PLAN):
-        if p.get("plan_id") == plan_id or p.get("name") == plan_id:
-            return p
     try:
         doc = plans_collection.find_one({"$or": [{"plan_id": plan_id}, {"name": plan_id}]})
         if doc:
@@ -307,11 +304,25 @@ def get_plan_by_id(plan_id):
             return clean
     except Exception:
         pass
+    for p in (*PLANS, FREE_PLAN):
+        if p.get("plan_id") == plan_id or p.get("name") == plan_id:
+            return p
     return None
 
 
 def get_all_plans():
     """Return independent plan records for request-specific currency conversions."""
+    try:
+        docs = list(plans_collection.find({"is_active": {"$ne": False}}))
+        if docs:
+            cleaned = []
+            for doc in docs:
+                item = dict(doc)
+                item.pop("_id", None)
+                cleaned.append(item)
+            return sorted(cleaned, key=lambda p: float(p.get("amount") or 0))
+    except Exception:
+        pass
     return [dict(plan) for plan in PLANS]
 
 

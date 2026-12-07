@@ -18,12 +18,14 @@ from django.contrib import admin
 from django.urls import path
 from .views import Administrator, Mirror, MirrorStreamView
 from .billing import Billing, RazorpayWebhook, BigBurryWebhook
+from .superadmin import Superadmin
 
 urlpatterns = [
     path('Administrator', Administrator.as_view()),
     path('Mirror', Mirror.as_view()),
     path('MirrorStream', MirrorStreamView.as_view()),
     path('Billing', Billing.as_view()),
+    path('Superadmin', Superadmin.as_view()),
     path('BigBurryWebhook', BigBurryWebhook.as_view()),
     path('RazorpayWebhook', RazorpayWebhook.as_view()),
 ]
