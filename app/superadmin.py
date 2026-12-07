@@ -159,7 +159,7 @@ def _all_db_plans():
         if pid:
             seen.add(pid)
         result.append(item)
-    for fallback in PLANS:
+    for fallback in (FREE_PLAN, *PLANS):
         if fallback['plan_id'] not in seen:
             result.append(dict(fallback))
     return sorted(result, key=lambda p: float(p.get('amount') or 0))
@@ -548,6 +548,7 @@ class Superadmin(APIView):
             elif not isinstance(benefits, list):
                 benefits = []
 
+            razorpay_plan_id = str(request.data.get('razorpay_plan_id') or '').strip()
             now = int(time.time())
             doc = {
                 'plan_id': plan_id,
@@ -556,6 +557,7 @@ class Superadmin(APIView):
                 'currency': str(request.data.get('currency') or 'INR').upper(),
                 'period': str(request.data.get('period') or 'monthly'),
                 'interval': _safe_int(request.data.get('interval'), 1, 1, 12),
+                'razorpay_plan_id': razorpay_plan_id,
                 'sites': _opt_int(request.data.get('sites')),
                 'mirrors_per_site': _opt_int(request.data.get('mirrors_per_site')),
                 'max_mirrors': _opt_int(request.data.get('max_mirrors')),

@@ -31,6 +31,9 @@ class RecurringBillingError(Exception):
 
 
 def _configured_plan(plan):
+    db_plan_id = str((plan or {}).get("razorpay_plan_id") or "").strip()
+    if db_plan_id:
+        return db_plan_id
     return os.environ.get(_PLAN_VARIABLES.get(plan["plan_id"], ""), "").strip()
 
 

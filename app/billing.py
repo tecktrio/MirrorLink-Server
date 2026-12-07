@@ -84,9 +84,10 @@ PLAN = BUSINESS_PLAN
 
 for p in PLANS:
     try:
+        now = int(time.time())
         plans_collection.update_one(
             {"plan_id": p["plan_id"]},
-            {"$set": {**p, "updated_at": int(time.time())}, "$setOnInsert": {"created_at": int(time.time())}},
+            {"$setOnInsert": {**p, "created_at": now, "updated_at": now}},
             upsert=True
         )
     except Exception as exc:
@@ -547,8 +548,8 @@ class Billing(APIView):
             try:
                 if service == "cancel_renewal":
                     return Response({"status_code": 200, "subscription": cancel_renewal(admin)})
-                chosen_plan = next((p for p in PLANS if p["plan_id"] == request.data.get("plan_id")), None)
-                if chosen_plan is None:
+                chosen_plan = get_plan_by_id(request.data.get("plan_id"))
+                if chosen_plan is None or chosen_plan.get("is_active") is False or float(chosen_plan.get("amount") or 0) <= 0:
                     return error_response("Choose a valid monthly plan.", 400)
                 checkout = start_checkout(admin, chosen_plan)
                 return Response({"status_code": 200, "plan": chosen_plan, **checkout})
