@@ -7,7 +7,7 @@ from rest_framework.views import APIView
 
 from .models import administrators_collection, users_collection, plans_collection
 from .models import mirror_collection, sites_collection
-from .recurring_billing import RecurringBillingError, RazorpayWebhook, cancel_renewal, refresh_subscription, start_checkout
+from .recurring_billing import RecurringBillingError, RazorpayWebhook, cancel_renewal, refresh_subscription, start_checkout, provider_plan_id, activate_free_plan
 
 SOURCE_APP_NAME = os.environ.get("BIGBURRY_SOURCE_APP", "mirrorlink").strip() or "mirrorlink"
 
@@ -294,6 +294,18 @@ def get_current_plan():
     return BUSINESS_PLAN
 
 
+def catalog_plan(plan, *, builtin=False):
+    result = dict(plan)
+    if builtin and result["plan_id"] != FREE_PLAN["plan_id"]:
+        result["razorpay_plan_id"] = provider_plan_id(result, allow_env=True)
+        result["requires_checkout"] = True
+    else:
+        result["requires_checkout"] = bool(provider_plan_id(result))
+        if not result["requires_checkout"]:
+            result["amount"] = 0
+    return result
+
+
 def get_plan_by_id(plan_id):
     """Retrieve plan by id or name from DB first, then memory."""
     if not plan_id:
@@ -303,12 +315,12 @@ def get_plan_by_id(plan_id):
         if doc:
             clean = dict(doc)
             clean.pop("_id", None)
-            return clean
+            return catalog_plan(clean)
     except Exception:
         pass
     for p in (*PLANS, FREE_PLAN):
         if p.get("plan_id") == plan_id or p.get("name") == plan_id:
-            return p
+            return catalog_plan(p, builtin=True)
     return None
 
 
@@ -321,11 +333,11 @@ def get_all_plans():
             for doc in docs:
                 item = dict(doc)
                 item.pop("_id", None)
-                cleaned.append(item)
+                cleaned.append(catalog_plan(item))
             return sorted(cleaned, key=lambda p: float(p.get("amount") or 0))
     except Exception:
         pass
-    return [dict(plan) for plan in PLANS]
+    return [catalog_plan(plan, builtin=True) for plan in (FREE_PLAN, *PLANS)]
 
 
 def get_user_plan(user):
@@ -503,7 +515,7 @@ class Billing(APIView):
                 # Free plan auto-renews
                 plan_id = saved.get("plan_id")
                 plan_obj = get_plan_by_id(plan_id)
-                if plan_obj and float(plan_obj.get("amount", 0)) == 0:
+                if plan_obj and not plan_obj["requires_checkout"] and not saved.get("razorpay_subscription_id"):
                     saved = activate_user_subscription(
                         admin["_id"],
                         plan=plan_obj,
@@ -549,11 +561,21 @@ class Billing(APIView):
             try:
                 if service == "cancel_renewal":
                     return Response({"status_code": 200, "subscription": cancel_renewal(admin)})
-                chosen_plan = get_plan_by_id(request.data.get("plan_id"))
-                if chosen_plan is None or chosen_plan.get("is_active") is False or float(chosen_plan.get("amount") or 0) <= 0:
-                    return error_response("Choose a valid monthly plan.", 400)
-                checkout = start_checkout(admin, chosen_plan, current_plan=get_user_plan(admin))
-                return Response({"status_code": 200, "plan": chosen_plan, **checkout})
+                plan_id = request.data.get("plan_id")
+                chosen_plan = get_plan_by_id(plan_id) if isinstance(plan_id, str) else None
+                if chosen_plan is None or chosen_plan.get("is_active") is False:
+                    return error_response("Choose a valid plan.", 400)
+                if chosen_plan["requires_checkout"]:
+                    checkout = start_checkout(admin, chosen_plan, current_plan=get_user_plan(admin))
+                    return Response({"status_code": 200, "plan": chosen_plan, **checkout})
+                subscription = activate_free_plan(admin, chosen_plan)
+                return Response({
+                    "status_code": 200,
+                    "status_text": f"{chosen_plan['name']} is active.",
+                    "plan_active": True,
+                    "plan": chosen_plan,
+                    "subscription": subscription,
+                })
             except RecurringBillingError as exc:
                 return error_response(str(exc), exc.status)
 

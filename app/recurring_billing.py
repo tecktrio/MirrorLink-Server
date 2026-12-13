@@ -33,9 +33,9 @@ class RecurringBillingError(Exception):
         self.status = status
 
 
-def _configured_plan(plan):
+def provider_plan_id(plan, *, allow_env=False):
     db_plan_id = str((plan or {}).get("razorpay_plan_id") or "").strip()
-    if db_plan_id:
+    if db_plan_id or not allow_env:
         return db_plan_id
     return os.environ.get(_PLAN_VARIABLES.get(plan["plan_id"], ""), "").strip()
 
@@ -172,9 +172,43 @@ def delete_razorpay_plan(razorpay_plan_id):
     return True
 
 
+def activate_free_plan(admin, plan):
+    current = admin.get("subscription") or {}
+    if current.get("razorpay_subscription_id") and (
+        current.get("provider_status") not in _TERMINAL
+        or (current.get("current_end") or 0) > time.time()
+    ):
+        raise RecurringBillingError("An existing Razorpay subscription must end before switching to a free plan.", 409)
+    if current.get("status") == "active" and current.get("plan_id") == plan["plan_id"] and current.get("current_end") is None:
+        return current
+
+    now = int(time.time())
+    subscription = {
+        "plan_id": plan["plan_id"],
+        "plan_name": plan["name"],
+        "amount": 0,
+        "status": "active",
+        "current_start": now,
+        "current_end": None,
+        "charge_at": None,
+        "updated_at": now,
+    }
+    # Do not overwrite a subscription or checkout changed by a concurrent webhook or request.
+    query = {
+        "_id": admin["_id"],
+        "subscription": admin.get("subscription"),
+        "billing_checkout": None,
+    }
+    update = {"$set": {"subscription": subscription}}
+    if not administrators_collection.update_one(query, update).matched_count:
+        raise RecurringBillingError("A subscription change is already pending. Refresh and try again.", 409)
+    users_collection.update_one({"_id": admin["_id"]}, update, upsert=True)
+    return subscription
+
+
 def start_checkout(admin, plan, current_plan=None):
-    provider_plan_id = _configured_plan(plan)
-    if not os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip() or not re.fullmatch(r"plan_[A-Za-z0-9]+", provider_plan_id):
+    gateway_plan_id = provider_plan_id(plan)
+    if not os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip() or not re.fullmatch(r"plan_[A-Za-z0-9]+", gateway_plan_id):
         raise RecurringBillingError("Monthly autopay for this plan is currently unavailable.", 503)
     current = refresh_subscription(admin)
     is_current_active = (
@@ -223,7 +257,7 @@ def start_checkout(admin, plan, current_plan=None):
         raise RecurringBillingError("Checkout is already being prepared. Try again shortly.", 409)
     owner = {"_id": admin["_id"], "billing_checkout.token": token}
     try:
-        details = _provider("GET", f"plans/{provider_plan_id}")
+        details = _provider("GET", f"plans/{gateway_plan_id}")
         item = details.get("item", {})
         expected_period = str(plan.get("period") or "monthly").lower()
         expected_interval = max(1, int(plan.get("interval") or 1))
@@ -237,7 +271,7 @@ def start_checkout(admin, plan, current_plan=None):
         ):
             raise RecurringBillingError("The Razorpay monthly plan does not match the advertised price.", 503)
         entity = _provider("POST", "subscriptions", json={
-            "plan_id": provider_plan_id,
+            "plan_id": gateway_plan_id,
             "total_count": 120,
             "total_count": 36,
             "quantity": 1,
@@ -250,7 +284,7 @@ def start_checkout(admin, plan, current_plan=None):
             "plan_name": plan["name"],
             "amount": plan["amount"],
             "currency": expected_currency,
-            "razorpay_plan_id": provider_plan_id,
+            "razorpay_plan_id": gateway_plan_id,
             "razorpay_subscription_id": entity["id"],
             "short_url": url,
         }
