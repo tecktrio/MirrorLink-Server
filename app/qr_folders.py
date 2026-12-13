@@ -286,7 +286,10 @@ def validate_folder(data):
     if 'elements' in frame:
         design['elements'] = frame_elements(frame['elements'], width, height)
 
-    return {'name': name, 'items': refs, 'payments': links, 'frame': design}
+    fields = {'name': name, 'items': refs, 'payments': links, 'frame': design}
+    if 'loading_logo' in data:
+        fields['loading_logo'] = frame_image(data['loading_logo'])
+    return fields
 
 
 def manage_folders(data, service, administrator):
@@ -357,6 +360,11 @@ def public_folder(id_):
                     item['fallback_url'] = signed
             items.append(item)
     return Response(
-        {'data': {'name': folder['name'], 'items': items, 'payments': folder['payments']}},
+        {'data': {
+            'name': folder['name'],
+            'items': items,
+            'payments': folder['payments'],
+            'loading_logo': folder.get('loading_logo', ''),
+        }},
         headers={'Cache-Control': 'no-store'},
     )
