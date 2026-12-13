@@ -1,3 +1,5 @@
+import base64
+import binascii
 import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -14,7 +16,12 @@ folders = db['qr_folders']
 PRIVATE_SERVICES = ('ListQrFolders', 'SaveQrFolder', 'DeleteQrFolder')
 FOLDER_FIELDS = {'administrator_id': 0, 'updated_at': 0}
 VIDEO_FORMATS = {'mp4', 'mov', 'webm', 'm4v', 'avi', 'mkv'}
-LAYOUT_LIMITS = {'title': (36, 724), 'code': (200, 560), 'caption': (36, 724)}
+FRAME_WIDTH = 600
+FRAME_HEIGHT = 760
+MAX_FRAME_ELEMENTS = 12
+MIN_CODE_SIZE = 140
+MIN_FRAME_SIZE = 200
+MAX_FRAME_SIZE = 1600
 COLOR = re.compile(r'#[a-fA-F0-9]{6}')
 
 
@@ -81,6 +88,77 @@ def library_entries(items, owner_id):
     return entries
 
 
+
+def frame_image(value):
+    if value == '':
+        return value
+    if not isinstance(value, str) or len(value) > 1_400_000:
+        raise ValueError('Use a PNG or JPEG under 1 MB for frame images.')
+    prefix, _, encoded = value.partition(',')
+    signatures = {'data:image/png;base64': b'\x89PNG\r\n\x1a\n', 'data:image/jpeg;base64': b'\xff\xd8\xff'}
+    try:
+        image = base64.b64decode(encoded, validate=True) if prefix in signatures else b''
+    except (ValueError, binascii.Error):
+        image = b''
+    if not image or len(image) > 1_048_576 or not image.startswith(signatures[prefix]):
+        raise ValueError('Use a PNG or JPEG under 1 MB for frame images.')
+    return value
+
+def frame_integer(value, minimum, maximum):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError('Keep frame elements inside the design.')
+    return value
+
+
+def frame_position(point, radius_x, radius_y, width=FRAME_WIDTH, height=FRAME_HEIGHT):
+    if not isinstance(point, dict):
+        raise ValueError('Keep frame elements inside the design.')
+    return {
+        'x': frame_integer(point.get('x'), radius_x, width - radius_x),
+        'y': frame_integer(point.get('y'), radius_y, height - radius_y),
+    }
+
+
+def frame_elements(elements, frame_width, frame_height):
+    if not isinstance(elements, list) or len(elements) > MAX_FRAME_ELEMENTS:
+        raise ValueError(f'A frame can hold up to {MAX_FRAME_ELEMENTS} text and image elements.')
+    result = []
+    image_length = 0
+    for element in elements:
+        if not isinstance(element, dict):
+            raise ValueError('Choose a text or image element.')
+        kind = element.get('type')
+        if kind == 'text':
+            size = frame_integer(element.get('size'), 12, 80)
+            color = element.get('color')
+            if not isinstance(color, str) or not COLOR.fullmatch(color):
+                raise ValueError('Choose a valid text color.')
+            weight = element.get('weight', 500)
+            if weight not in (500, 700):
+                raise ValueError('Choose regular or bold text.')
+            result.append({
+                'type': kind, 'text': text_field(element, 'text', 120), 'size': size,
+                'color': color, 'weight': weight,
+                **frame_position(element, 24, (size * 7 + 9) // 10, frame_width, frame_height),
+            })
+        elif kind == 'image':
+            source = frame_image(element.get('source'))
+            if not source:
+                raise ValueError('Choose an image for each image element.')
+            image_length += len(source)
+            if image_length > 6_000_000:
+                raise ValueError('The frame has too much image data. Use smaller images.')
+            width = frame_integer(element.get('width'), 24, frame_width)
+            height = frame_integer(element.get('height'), 24, frame_height)
+            result.append({
+                'type': kind, 'source': source, 'width': width, 'height': height,
+                **frame_position(element, (width + 1) // 2, (height + 1) // 2, frame_width, frame_height),
+            })
+        else:
+            raise ValueError('Choose a text or image element.')
+    return result
+
+
 def validate_folder(data):
     if not isinstance(data, dict):
         raise ValueError('Provide folder details.')
@@ -121,13 +199,67 @@ def validate_folder(data):
         if not isinstance(value, str) or not COLOR.fullmatch(value):
             raise ValueError('Choose valid frame colors.')
         design[field] = value
-    for field, (min_y, max_y) in LAYOUT_LIMITS.items():
-        point = frame.get(f'{field}Position')
-        min_x = 200 if field == 'code' else 40
-        if (not isinstance(point, dict) or type(point.get('x')) is not int or type(point.get('y')) is not int
-                or not min_x <= point['x'] <= 600 - min_x or not min_y <= point['y'] <= max_y):
-            raise ValueError('Keep frame elements inside the design.')
-        design[f'{field}Position'] = {'x': point['x'], 'y': point['y']}
+    for field in ('codeColor', 'codeBackground'):
+        if field in frame:
+            value = frame[field]
+            if not isinstance(value, str) or not COLOR.fullmatch(value):
+                raise ValueError('Choose valid QR code colors.')
+            design[field] = value
+    if 'codeMargin' in frame:
+        margin = frame['codeMargin']
+        if type(margin) is not int or not 0 <= margin <= 8:
+            raise ValueError('Choose a QR margin between 0 and 8.')
+        design['codeMargin'] = margin
+    if 'codeTransparent' in frame:
+        transparent = frame['codeTransparent']
+        if type(transparent) is not bool:
+            raise ValueError('Choose a valid QR background setting.')
+        design['codeTransparent'] = transparent
+    if 'codePattern' in frame:
+        pattern = frame['codePattern']
+        if pattern not in ('square', 'rounded', 'dots'):
+            raise ValueError('Choose a valid QR code pattern.')
+        design['codePattern'] = pattern
+    for field, minimum, maximum in (('titleSize', 16, 80), ('captionSize', 12, 60)):
+        if field in frame:
+            size = frame[field]
+            if type(size) is not int or not minimum <= size <= maximum:
+                raise ValueError(f'Choose a text size between {minimum} and {maximum}.')
+            design[field] = size
+    for field in ('backgroundImage', 'logoImage'):
+        if field in frame:
+            design[field] = frame_image(frame[field])
+    if 'backgroundFit' in frame:
+        if frame['backgroundFit'] not in ('cover', 'contain'):
+            raise ValueError('Choose a valid background image fit.')
+        design['backgroundFit'] = frame['backgroundFit']
+    if 'imageShade' in frame:
+        shade = frame['imageShade']
+        if type(shade) is not int or not 0 <= shade <= 80:
+            raise ValueError('Choose an image shade from 0 to 80.')
+        design['imageShade'] = shade
+    if 'borderColor' in frame:
+        color = frame['borderColor']
+        if not isinstance(color, str) or (color and not COLOR.fullmatch(color)):
+            raise ValueError('Choose a valid border color.')
+        design['borderColor'] = color
+
+    for field, default_y in (('titlePosition', 115), ('captionPosition', 637)):
+        point = frame.get(field, {'x': 300, 'y': default_y})
+        design[field] = frame_position(point, 40, 36)
+
+    width = frame_integer(frame.get('frameWidth', FRAME_WIDTH), MIN_FRAME_SIZE, MAX_FRAME_SIZE)
+    height = frame_integer(frame.get('frameHeight', FRAME_HEIGHT), MIN_FRAME_SIZE, MAX_FRAME_SIZE)
+    if 'frameWidth' in frame or 'frameHeight' in frame:
+        design.update(frameWidth=width, frameHeight=height)
+
+    code_size = frame_integer(frame.get('codeSize', 400), MIN_CODE_SIZE, min(width, height))
+    code_radius = (code_size + 1) // 2
+    design['codePosition'] = frame_position(frame.get('codePosition'), code_radius, code_radius, width, height)
+    if 'codeSize' in frame:
+        design['codeSize'] = code_size
+    if 'elements' in frame:
+        design['elements'] = frame_elements(frame['elements'], width, height)
 
     return {'name': name, 'items': refs, 'payments': links, 'frame': design}
 
