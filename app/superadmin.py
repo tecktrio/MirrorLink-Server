@@ -21,6 +21,7 @@ from .billing import (
     administrator_ids,
     get_plan_by_id,
     get_user_plan,
+    plan_capacity,
 )
 from .models import (
     administrators_collection,
@@ -152,8 +153,14 @@ def _site_lookup_map():
 def _all_db_plans():
     docs = list(plans_collection.find({}))
     if not docs:
-        return [dict(p) for p in (*PLANS, FREE_PLAN)]
-    result = [serialize_doc(dict(doc)) for doc in docs]
+        docs = PLANS
+    result = []
+    for doc in docs:
+        plan = {**doc, **plan_capacity(doc)}
+        plan.pop('mirrors_per_site', None)
+        result.append(serialize_doc(plan))
+    if not any(plan.get('plan_id') == FREE_PLAN['plan_id'] for plan in result):
+        result.append({**FREE_PLAN, 'is_builtin_default': True})
     return sorted(result, key=lambda p: float(p.get('amount') or 0))
 
 
@@ -538,15 +545,28 @@ class Superadmin(APIView):
                 plan_id = f'mirrorlink-{slug}-{period}'
             existing = existing or {}
 
-            def _opt_int(v):
-                if v is None or v == '' or str(v).lower() == 'unlimited':
+            def read_limit(key, previous):
+                value = request.data.get(key, previous)
+                if value is None or str(value).strip().lower() in ('', 'unlimited'):
                     return None
-                return int(v)
+                text = str(value).strip()
+                if not re.fullmatch(r'[0-9]{1,19}', text) or int(text) > 2**63 - 1:
+                    raise ValueError(key)
+                return int(text)
 
             try:
                 amount = float(request.data.get('amount', 0))
             except (TypeError, ValueError):
                 return Response({'status_code': 400, 'status_text': 'Invalid amount.'}, status=400)
+
+            previous_limits = {**existing, **plan_capacity(existing)} if existing else {}
+            fields = {'sites': 'Site limit', 'max_mirrors': 'Total screen limit',
+                      'contents_per_mirror': 'Content per screen limit', 'total_contents': 'Total content limit'}
+            try:
+                capacity = {key: read_limit(key, previous_limits.get(key)) for key in fields}
+            except ValueError as exc:
+                return Response({'status_code': 400,
+                                 'status_text': f'{fields[exc.args[0]]} must be a non-negative whole number or unlimited.'}, status=400)
 
             benefits = request.data.get('benefits')
             if isinstance(benefits, str):
@@ -593,18 +613,14 @@ class Superadmin(APIView):
                 'period': period,
                 'interval': interval,
                 'razorpay_plan_id': razorpay_plan_id,
-                'sites': _opt_int(request.data.get('sites')),
-                'mirrors_per_site': _opt_int(request.data.get('mirrors_per_site')),
-                'max_mirrors': _opt_int(request.data.get('max_mirrors')),
-                'contents_per_mirror': _opt_int(request.data.get('contents_per_mirror')),
-                'total_contents': _opt_int(request.data.get('total_contents')),
+                **capacity,
                 'description': description,
                 'benefits': benefits,
                 'is_active': request.data.get('is_active', True) is not False,
                 'updated_at': now,
             }
             if existing.get('_id'):
-                plans_collection.update_one({'_id': existing['_id']}, {'$set': doc})
+                plans_collection.update_one({'_id': existing['_id']}, {'$set': doc, '$unset': {'mirrors_per_site': ''}})
             else:
                 plans_collection.update_one(
                     {'plan_id': plan_id},

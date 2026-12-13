@@ -20,7 +20,6 @@ FREE_PLAN = {
     "interval": 1,
     "total_count": None,
     "sites": 1,
-    "mirrors_per_site": 1,
     "max_mirrors": 1,
     "contents_per_mirror": None,
     "total_contents": None,
@@ -47,7 +46,6 @@ STANDARD_PLAN = {
     "plan_id": "mirrorlink-standard-monthly",
     "name": "ScreenPilot Standard",
     "amount": 499.00,
-    "mirrors_per_site": 2,
     "max_mirrors": 2,
     "description": "Manage two screens at one site with unlimited content.",
     "benefits": ["1 site", "2 screens", *FREE_PLAN["benefits"][2:]],
@@ -62,7 +60,6 @@ BUSINESS_PLAN = {
     "interval": 1,
     "total_count": 120,
     "sites": None,
-    "mirrors_per_site": None,
     "max_mirrors": None,
     "contents_per_mirror": None,
     "total_contents": None,
@@ -294,8 +291,20 @@ def get_current_plan():
     return BUSINESS_PLAN
 
 
+def plan_capacity(plan):
+    sites = plan.get("sites", 1)
+    if "max_mirrors" in plan:
+        screens = plan["max_mirrors"]
+    else:
+        # Older plan documents derived their account allowance from these fields.
+        per_site = plan.get("mirrors_per_site", 1)
+        screens = sites * per_site if sites is not None and per_site is not None else None
+    return {"sites": sites, "max_mirrors": screens}
+
+
 def catalog_plan(plan, *, builtin=False):
-    result = dict(plan)
+    result = {**plan, **plan_capacity(plan)}
+    result.pop("mirrors_per_site", None)
     if builtin and result["plan_id"] != FREE_PLAN["plan_id"]:
         result["razorpay_plan_id"] = provider_plan_id(result, allow_env=True)
         result["requires_checkout"] = True
@@ -361,15 +370,12 @@ def get_user_plan(user):
 
 
 def get_user_plan_limits(user):
-    """Return enforce limits for a user based on their subscription."""
+    """Return account-wide site, screen, and content allowances."""
     plan = get_user_plan(user) or FREE_PLAN
-    sites = plan.get("sites", 1)
-    per_site = plan.get("mirrors_per_site", 1)
-    default_total = sites * per_site if sites is not None and per_site is not None else None
     return {
-        "sites": sites,
-        "mirrors_per_site": per_site,
-        "max_mirrors": plan.get("max_mirrors", default_total),
+        **plan_capacity(plan),
+        # Older clients still read this field.
+        "mirrors_per_site": None,
         "contents_per_mirror": plan.get("contents_per_mirror"),
         "total_contents": plan.get("total_contents"),
     }
