@@ -1,0 +1,132 @@
+# Put this file in .github/workflows/ in the Mirrorlink Server repo only.
+# Trigger: master, the existing default branch. Restrict production to master.
+#
+# REQUIRED in GitHub:
+#   Create environment "production" with the intended branch and reviewer rules.
+#   Environment variables: AWS_REGION, AWS_ACCOUNT_ID, MIRRORLINK_RELEASE_BUCKET,
+#     MIRRORLINK_EC2_INSTANCE_IDS (space-separated), MIRRORLINK_SSM_DOCUMENT,
+#     MIRRORLINK_SSM_DOCUMENT_VERSION (numeric, approved).
+#   Environment secrets: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY;
+#     AWS_SESSION_TOKEN only for temporary AWS credentials. No GitHub PAT needed.
+#   Repository variable MIRRORLINK_ENABLE_PRODUCTION: set to true only after testing.
+#
+# REQUIRED in AWS: SSM-managed instance(s), a private artifacts bucket, and a
+# narrowly scoped, versioned custom SSM Command document for Server.
+# The document accepts ArtifactBucket, ArtifactKey, ArtifactSha256, CommitSha
+# (String parameters). It must enforce the approved bucket and this component's
+# key prefix, verify the checksum, deploy atomically, and roll back on failure.
+# It should use a host-level deployment lock across the three repos, preserve
+# host configuration/secrets, and exit nonzero if the app health check fails.
+# Restart only the Django app's approved service; do not reboot the instance.\n# Review packaged source for embedded secrets and handle DB migrations separately.
+# Do not substitute AWS-RunShellScript. Scope IAM to this bucket prefix, the
+# approved custom document and instance IDs; grant instances read-only artifact access.
+
+name: Mirrorlink Server CI and EC2 deploy
+
+'on':
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      # Add manage.py check/test once safe CI database and settings are configured.
+      - run: python -m compileall -q app mirrorlink_server manage.py db_connection.py s3_config.py
+      - name: Package tracked application code, excluding the repository database
+        run: |
+          git archive --format=tar.gz -o "$RUNNER_TEMP/release.tar.gz" "$GITHUB_SHA" \
+            app mirrorlink_server manage.py requirements.txt db_connection.py s3_config.py \
+            ':!**/.env' ':!**/.env.*' ':!**/*.sqlite3' ':!**/*.pem' ':!**/*.key'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mirrorlink-server-release
+          path: ${{ runner.temp }}/release.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    needs: ci
+    # Remove the initial hard stop below only after validating the AWS setup.
+    if: ${{ vars.MIRRORLINK_ENABLE_PRODUCTION == 'true' && false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    concurrency:
+      group: mirrorlink-server-production
+      cancel-in-progress: false
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      RELEASE_BUCKET: ${{ vars.MIRRORLINK_RELEASE_BUCKET }}
+      INSTANCE_IDS: ${{ vars.MIRRORLINK_EC2_INSTANCE_IDS }}
+      SSM_DOCUMENT: ${{ vars.MIRRORLINK_SSM_DOCUMENT }}
+      SSM_VERSION: ${{ vars.MIRRORLINK_SSM_DOCUMENT_VERSION }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mirrorlink-server-release
+      - name: Validate deployment target
+        shell: bash
+        run: |
+          for key in AWS_REGION AWS_ACCOUNT_ID RELEASE_BUCKET INSTANCE_IDS SSM_DOCUMENT SSM_VERSION; do
+            [[ -n "${!key}" ]] || { echo "Missing production setting: $key" >&2; exit 1; }
+          done
+          [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]
+          [[ "$SSM_VERSION" =~ ^[1-9][0-9]*$ ]]
+          [[ "$SSM_DOCUMENT" != AWS-* ]]
+          read -ra instances <<< "$INSTANCE_IDS"
+          for id in "${instances[@]}"; do
+            [[ "$id" =~ ^i-([0-9a-f]{8}|[0-9a-f]{17})$ ]]
+          done
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
+      - name: Upload release and deploy through Systems Manager
+        shell: bash
+        run: |
+          read -ra instances <<< "$INSTANCE_IDS"
+          key="mirrorlink/server/$GITHUB_SHA/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz"
+          sha=$(sha256sum release.tar.gz | cut -d' ' -f1)
+          aws s3api put-object --bucket "$RELEASE_BUCKET" --key "$key" \
+            --body release.tar.gz --expected-bucket-owner "$AWS_ACCOUNT_ID" >/dev/null
+          params=$(jq -cn --arg b "$RELEASE_BUCKET" --arg k "$key" --arg s "$sha" \
+            --arg c "$GITHUB_SHA" '{ArtifactBucket:[$b],ArtifactKey:[$k],ArtifactSha256:[$s],CommitSha:[$c]}')
+          command_id=$(aws ssm send-command --document-name "$SSM_DOCUMENT" \
+            --document-version "$SSM_VERSION" --instance-ids "${instances[@]}" \
+            --parameters "$params" --max-concurrency 1 --max-errors 0 \
+            --query 'Command.CommandId' --output text)
+          for id in "${instances[@]}"; do
+            status=Pending
+            for attempt in $(seq 1 100); do
+              if result=$(aws ssm get-command-invocation --command-id "$command_id" \
+                --instance-id "$id" --query Status --output text 2>&1); then
+                status="$result"
+                case "$status" in
+                  Pending|InProgress|Delayed|Cancelling) ;;
+                  *) break ;;
+                esac
+              else
+                [[ "$result" == *InvocationDoesNotExist* ]] || { echo "$result" >&2; exit 1; }
+              fi
+              sleep 10
+            done
+            printf 'SSM command %s on %s: %s\n' "$command_id" "$id" "$status"
+            [[ "$status" == Success ]] || exit 1
+          done
