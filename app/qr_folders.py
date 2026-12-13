@@ -1,15 +1,20 @@
 import base64
 import binascii
+import logging
+import os
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
 from rest_framework.response import Response
+from s3_config import content_preview_url, stored_object_key
 
 from .billing import administrator_ids
+from .cloudfront import cloudfront_endpoint, cloudfront_signer, cloudfront_url
 from .models import content_collection, db, menus_collection
 
 folders = db['qr_folders']
@@ -23,6 +28,26 @@ MIN_CODE_SIZE = 140
 MIN_FRAME_SIZE = 200
 MAX_FRAME_SIZE = 1600
 COLOR = re.compile(r'#[a-fA-F0-9]{6}')
+
+
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def qr_media_delivery():
+    endpoint = os.getenv('MIRRORLINK_QR_CDN_URL', '').strip()
+    if not endpoint:
+        return None
+    try:
+        endpoint = cloudfront_endpoint(endpoint, 'MIRRORLINK_QR_CDN_URL')
+        key_id = os.getenv('MIRRORLINK_QR_CDN_KEY_ID', '').strip()
+        key_file = os.getenv('MIRRORLINK_QR_CDN_KEY_FILE', '').strip()
+        if not key_id or not key_file:
+            raise ValueError('QR media CDN requires a public key ID and private key file.')
+        return endpoint, cloudfront_signer(key_id, key_file)
+    except (OSError, ValueError, TypeError):
+        logger.exception('QR media CDN configuration is invalid. Using S3 delivery.')
+        return None
 
 
 def error(message, status=400):
@@ -316,5 +341,22 @@ def public_folder(id_):
         return error('This QR folder is unavailable.', 404)
     refs = folder['items']
     entries = library_entries(refs, folder['administrator_id'])
-    items = [entries[key] for item in refs if (key := (item['kind'], item['id'])) in entries]
-    return Response({'data': {'name': folder['name'], 'items': items, 'payments': folder['payments']}})
+    items = []
+    delivery = qr_media_delivery()
+    for ref in refs:
+        entry = entries.get((ref['kind'], ref['id']))
+        if entry:
+            url = entry['url']
+            prefixes = ('contents/',) if entry['kind'] == 'media' else ('menus/',)
+            signed = content_preview_url(url, prefixes=prefixes)
+            item = {**entry, 'url': signed or url}
+            if delivery and (key := stored_object_key(url, prefixes)):
+                endpoint, signer = delivery
+                item['url'] = cloudfront_url(endpoint, signer, key, 3600)
+                if signed:
+                    item['fallback_url'] = signed
+            items.append(item)
+    return Response(
+        {'data': {'name': folder['name'], 'items': items, 'payments': folder['payments']}},
+        headers={'Cache-Control': 'no-store'},
+    )

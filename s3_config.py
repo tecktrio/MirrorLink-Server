@@ -53,7 +53,7 @@ _presigned_cache_lock = threading.Lock()
 _PRESIGNED_TTL_SECONDS = 1800
 
 
-def content_preview_url(url, prefixes=('contents/', 'thumbnails/')):
+def stored_object_key(url, prefixes):
     if not isinstance(url, str) or not AWS_STORAGE_BUCKET_NAME:
         return None
     parsed = urllib.parse.urlsplit(url)
@@ -66,6 +66,14 @@ def content_preview_url(url, prefixes=('contents/', 'thumbnails/')):
     key = urllib.parse.unquote(parsed.path.lstrip('/'))
     if parsed.scheme != 'https' or not parsed.hostname or parsed.hostname not in domains or not key.startswith(prefixes):
         return None
+    return key
+
+
+def content_preview_url(url, prefixes=('contents/', 'thumbnails/')):
+    key = stored_object_key(url, prefixes)
+    if key is None:
+        return None
+    bucket = AWS_STORAGE_BUCKET_NAME
     now = time.monotonic()
     with _presigned_cache_lock:
         cached = _presigned_cache.get(key)

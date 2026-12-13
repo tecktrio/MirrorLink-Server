@@ -44,6 +44,20 @@ Load-test on a staging instance at 100, 300, and 1,000 active feeds with ten vie
 
 To enable CloudFront for every screen processed by the worker, set `MIRRORLINK_HLS_CDN_SCREENS=*` in the worker environment and restart it. Leave `MIRRORLINK_HLS_SCREENS` unset if the worker should discover every registered screen.
 
+## CloudFront delivery for public QR folders
+
+Configure cache behaviors for `contents/*` and `menus/*` on the private S3 REST origin. Use Origin Access Control and scope its bucket-policy grant to those prefixes and the distribution ARN. Require a trusted key group on both behaviors. Use HTTPS and GET/HEAD. Choose a cache policy such as CachingOptimized so visitors requesting the same file share an edge cache entry, and use a price class that includes Europe.
+
+Set these values on the Django API service and restart it:
+
+```dotenv
+MIRRORLINK_QR_CDN_URL=https://your-distribution.cloudfront.net
+MIRRORLINK_QR_CDN_KEY_ID=your-cloudfront-public-key-id
+MIRRORLINK_QR_CDN_KEY_FILE=/secure/path/to/qr-cloudfront-private-key.pem
+```
+
+Use a 2048-bit RSA private key readable only by the API service account. Deploy the web viewer so it can retry through a signed S3 URL if CloudFront fails. Verify a QR folder from Finland with the browser cache disabled. Confirm that media requests use CloudFront, that a repeated request has an `X-Cache: Hit from cloudfront` response, and that removing the URL signature results in HTTP 403.
+
 ## Resumable media uploads
 
 The media upload page sends original files up to 5,000 MiB directly to S3 in 16 MiB parts. Django authenticates each control request, signs the individual parts, and creates the library record once S3 has assembled the object. Nginx and Django handle only the small control requests for this flow. **Update Screen** still prepares HLS after publication is requested.
