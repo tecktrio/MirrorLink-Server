@@ -715,6 +715,7 @@ class Command(BaseCommand):
             raise CommandError('Configured S3 storage, FFmpeg with libx264, and FFprobe are required.')
 
         query = {'_id': {'$in': [item for value in scope for item in (ObjectId(value), value)]}} if scope else {}
+        query['screen_type'] = {'$ne': 'token'}
         leases = mirror_collection.database['live_hls_leases']
         status_collection = mirror_collection
         single_worker = os.getenv('MIRRORLINK_HLS_SINGLE_WORKER') == '1'

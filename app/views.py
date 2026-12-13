@@ -27,6 +27,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
 from .live_hls import playback_status, screen_update_status, timeline_snapshot
+from .token_screens import TOKEN_SERVICES, manage_tokens, resolve_template, screen_summary, token_number
 from .media_library import register_media
 from .media_uploads import SERVICES as MEDIA_UPLOAD_SERVICES, media_upload
 from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_as_content
@@ -163,6 +164,8 @@ def live_screen_poll(mirror_id):
         mirror, status, message = live_screen_access(mirror_id)
         if mirror is None:
             return None, status, message
+        if mirror.get('screen_type') == 'token':
+            return mirror, status, message
         response = (
             {field: mirror[field] for field in ('_id', 'mirror_name', 'live_hls', 'playback_state') if field in mirror},
             status, message,
@@ -610,6 +613,13 @@ class Administrator(APIView):
             # print("Incoming service request:", service, "data:", request.data)
         else:
             return Response({'status_code': 400, 'status_text': 'Required service'}, status=400)
+
+        if service in TOKEN_SERVICES:
+            login_key = request.data.get('login_key')
+            administrator = get_administrator(login_key) if isinstance(login_key, str) else None
+            if not administrator:
+                return Response({'status_code': 401, 'status_text': 'Please sign in.'}, status=401)
+            return manage_tokens(service, request.data, administrator_ids(administrator['_id']))
 
         if service in MEDIA_UPLOAD_SERVICES:
             login_key = request.data.get('login_key')
@@ -1175,6 +1185,7 @@ class Administrator(APIView):
             
             administrator_id = administrator.get('_id')
             MyMirrors = mirror_collection.find({
+                'screen_type': {'$ne': 'token'},
                 'administrator_id': {'$in': [administrator_id, str(administrator_id), ObjectId(administrator_id)]},
                 '$or': [{'site_id': None}, {'site_id': {'$exists': False}}]
             })
@@ -1191,6 +1202,7 @@ class Administrator(APIView):
             limits = get_user_plan_limits(administrator)
             total_mirrors = count_administrator_mirrors(administrator_id)
             MyMirrors = mirror_collection.find({
+                'screen_type': {'$ne': 'token'},
                 'administrator_id': {'$in': [administrator_id, str(administrator_id), ObjectId(administrator_id)]}
             })
             MyMirrors_list = [format_mirror_doc(mirror) for mirror in MyMirrors]
@@ -1215,6 +1227,7 @@ class Administrator(APIView):
             limits = get_user_plan_limits(administrator)
             total_mirrors = count_administrator_mirrors(administrator_id)
             query = {
+                'screen_type': {'$ne': 'token'},
                 'administrator_id': {'$in': [administrator_id, str(administrator_id), ObjectId(administrator_id)]}
             }
             if site_id:
@@ -2147,9 +2160,9 @@ class Administrator(APIView):
                 return Response({'status_text': 'Screen not found.'}, status=404)
             return Response({'mirror_id': str(mirror['_id']), 'mirror_name': name})
 
-        elif service == 'AddMirror':
+        elif service in ('AddMirror', 'AddTokenScreen'):
             login_key = request.data.get('login_key')
-            administrator = get_administrator(login_key)
+            administrator = get_administrator(login_key) if isinstance(login_key, str) else None
             if not administrator:
                 return Response({'status_code': 401, 'status_text': 'invalid key'}, status=401)
             
@@ -2162,10 +2175,22 @@ class Administrator(APIView):
                 return Response({'status_code': 400, 'status_text': 'Enter a screen name between 1 and 120 characters.'}, status=400)
             mirror_name = mirror_name.strip()
 
-            mirror_description = request.data.get('mirror_description', '').strip()
+            token_fields = {}
+            if service == 'AddTokenScreen':
+                template = resolve_template(request.data.get('template_id'), administrator_ids(administrator_id))
+                number = request.data.get('number', 0)
+                if not template or not token_number(number):
+                    return Response({'status_code': 400, 'status_text': 'Select a template and enter a token number from 0 to 999999.'}, status=400)
+                token_fields = {'screen_type': 'token', 'token_display': {'number': number, 'template': template}}
+
+
+            mirror_description = request.data.get('mirror_description', '')
+            if token_fields and (not isinstance(mirror_description, str) or len(mirror_description.strip()) > 250):
+                return Response({'status_code': 400, 'status_text': 'Enter a description of up to 250 characters.'}, status=400)
+            mirror_description = mirror_description.strip()
             mirror_height = request.data.get('height', '1080')
             mirror_width = request.data.get('width', '1920')
-            site_id = request.data.get('site_id')
+            site_id = None if token_fields else request.data.get('site_id')
 
             site_obj_id = None
             if site_id:
@@ -2187,7 +2212,8 @@ class Administrator(APIView):
                     return Response({'status_code': 400, 'status_text': f"This plan allows up to {limits['mirrors_per_site']} mirror{'s' if limits['mirrors_per_site'] > 1 else ''} per site."}, status=400)
 
             current_time = time.time()
-            res = mirror_collection.insert_one({
+            screen_data = {
+                **token_fields,
                 'hls_timeline': {},
                 "mirror_name": mirror_name,
                 "mirror_description": mirror_description,
@@ -2199,8 +2225,12 @@ class Administrator(APIView):
                 "is_active": True,
                 "last_active_timestamp": current_time,
                 "contents": []
-            })
-            return Response({'status_code': 200, 'status_text': 'ok', 'mirror_id': str(res.inserted_id)})
+            }
+            res = mirror_collection.insert_one(screen_data)
+            response = {'status_code': 200, 'status_text': 'ok', 'mirror_id': str(res.inserted_id)}
+            if token_fields:
+                response['screen'] = screen_summary({**screen_data, '_id': res.inserted_id})
+            return Response(response)
 
         elif service == 'DeleteMirror':
             login_key = request.data.get('login_key')
@@ -2468,6 +2498,8 @@ class Administrator(APIView):
             mirror = owned_screen(request.data.get('mirror_id'), administrator['_id'])
             if not mirror:
                 return Response({'status_text': 'Screen not found.'}, status=404)
+            if mirror.get('screen_type') == 'token':
+                return Response({'status_code': 400, 'status_text': 'Token screens update from the Tokens page.'}, status=400)
             if service == 'UpdateScreen':
                 if not plan_is_active(administrator):
                     return Response({'status_text': 'Activate a subscription to publish this screen.'}, status=402)
@@ -2637,11 +2669,21 @@ class Mirror(APIView):
                 mirror_collection.update_one(
                     {'_id': mirror['_id']}, {'$set': {'last_active_timestamp': time.time()}}
                 )
+            if mirror.get('screen_type') == 'token':
+                return Response({
+                    'status_code': 200, 'status_text': 'ok',
+                    'mirror_id': str(mirror['_id']),
+                    'mirror_name': mirror.get('mirror_name', ''),
+                    'screen_type': 'token',
+                    'token_display': mirror['token_display'],
+                    'mqtt_url': os.getenv('MIRRORLINK_MQTT_WS_URL', ''),
+                }, headers={'Cache-Control': 'no-store'})
             return Response({
                 'status_code': 200,
                 'status_text': 'ok',
                 'mirror_id': str(mirror['_id']),
                 'mirror_name': mirror.get('mirror_name', ''),
+                'screen_type': 'broadcaster',
                 'stream': playback_status(mirror, include_url=True),
                 'playback_state': mirror.get('playback_state', 'playing'),
             }, headers={'Cache-Control': 'no-store'})

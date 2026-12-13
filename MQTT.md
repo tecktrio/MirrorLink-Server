@@ -43,3 +43,10 @@ location = /mqtt {
 Restart Mosquitto and reload Nginx after applying the deployment configuration. Keep port 9001 bound to loopback; browsers connect through HTTPS/WSS on port 443. If your broker is not Mosquitto, configure its equivalent WebSocket listener and proxy path.
 
 If browser clients need MQTT connection options, set `window.MIRRORLINK_MQTT_OPTIONS` in the viewer and web app HTML configuration (for example, username/password or a broker-issued short-lived credential). Apply broker ACLs so a display can subscribe only to its assigned `mirror/<id>` topic.
+
+
+## Token screens
+
+Set `MIRRORLINK_MQTT_WS_URL` on the API server to the broker's browser WebSocket URL, for example `wss://mirrorlink.bigburry.com/mqtt`. A viewer host can also set `window.MIRRORLINK_MQTT_URL` to override that URL. The viewer loads its MQTT client when it opens a token screen and listens for `token_updated` on its `mirror/<id>` topic. The notification prompts it to fetch the current number from the API. Regular status polling also refreshes the number if MQTT is disconnected.
+
+Deploy the updated API, HLS worker, viewer, and web dashboard together. The existing MQTT TCP listener receives server publishes, and the browser WebSocket listener delivers them to viewers. Use the existing viewer credentials and topic ACLs for browser connections.
