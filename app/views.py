@@ -27,6 +27,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
 from .live_hls import playback_status, screen_update_status, timeline_snapshot
+from .site_analytics import get_site_analytics, record_viewer_request
 from .site_scope import owned_site, site_references
 from .token_screens import TOKEN_SERVICES, manage_tokens, resolve_template, screen_summary, token_number
 from .media_library import register_media
@@ -168,7 +169,7 @@ def live_screen_poll(mirror_id):
         if mirror.get('screen_type') == 'token':
             return mirror, status, message
         response = (
-            {field: mirror[field] for field in ('_id', 'mirror_name', 'live_hls', 'playback_state') if field in mirror},
+            {field: mirror[field] for field in ('_id', 'mirror_name', 'live_hls', 'playback_state', 'site_id', 'administrator_id') if field in mirror},
             status, message,
         )
         cache.set(key, response, timeout=STREAM_POLL_CACHE_SECONDS)
@@ -614,6 +615,13 @@ class Administrator(APIView):
             # print("Incoming service request:", service, "data:", request.data)
         else:
             return Response({'status_code': 400, 'status_text': 'Required service'}, status=400)
+
+        if service == 'GetSiteAnalytics':
+            login_key = request.data.get('login_key')
+            administrator = get_administrator(login_key) if isinstance(login_key, str) else None
+            if not administrator:
+                return Response({'status_code': 401, 'status_text': 'Please sign in.'}, status=401)
+            return get_site_analytics(request.data, administrator_ids(administrator['_id']))
 
         if service in TOKEN_SERVICES:
             login_key = request.data.get('login_key')
@@ -2665,6 +2673,7 @@ class Mirror(APIView):
                 mirror_collection.update_one(
                     {'_id': mirror['_id']}, {'$set': {'last_active_timestamp': time.time()}}
                 )
+            record_viewer_request(mirror)
             if mirror.get('screen_type') == 'token':
                 return Response({
                     'status_code': 200, 'status_text': 'ok',
