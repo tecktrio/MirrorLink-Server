@@ -1,4 +1,5 @@
 import base64
+import logging
 import os
 import time
 import json
@@ -17,6 +18,7 @@ import shutil
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 from bson import ObjectId
+from pymongo.errors import PyMongoError
 from django.conf import settings
 from django.core.cache import caches
 from django.core.mail import EmailMultiAlternatives
@@ -28,6 +30,7 @@ from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
 from .live_hls import playback_status, screen_update_status, timeline_snapshot
 from .site_analytics import get_site_analytics, record_viewer_request
+from .site_resources import assign_unassigned_resources, first_site
 from .site_scope import owned_site, site_references
 from .token_screens import TOKEN_SERVICES, manage_tokens, resolve_template, screen_summary, token_number
 from .media_library import register_media
@@ -621,7 +624,7 @@ class Administrator(APIView):
             administrator = get_administrator(login_key) if isinstance(login_key, str) else None
             if not administrator:
                 return Response({'status_code': 401, 'status_text': 'Please sign in.'}, status=401)
-            return get_site_analytics(request.data, administrator_ids(administrator['_id']))
+            return get_site_analytics(request.data, administrator)
 
         if service in TOKEN_SERVICES:
             login_key = request.data.get('login_key')
@@ -1601,7 +1604,10 @@ class Administrator(APIView):
                     'administrator_id': {'$in': [administrator_id, str(administrator_id), ObjectId(administrator_id)]}
                 })
                 MySites_list = []
+                first = None
                 for site in MySites:
+                    if first is None or str(site['_id']) < str(first['_id']):
+                        first = site
                     s = dict(site)
                     if '_id' in s:
                         s['_id'] = str(s['_id'])
@@ -1610,6 +1616,11 @@ class Administrator(APIView):
                     if 'site_id' in s:
                         s['site_id'] = str(s['site_id'])
                     MySites_list.append(s)
+                if first:
+                    try:
+                        assign_unassigned_resources(administrator_id, apply=True, site=first)
+                    except PyMongoError:
+                        logging.getLogger(__name__).warning("Could not assign existing site resources during site listing.")
                 max_sites = limits.get('sites', 1)
                 return Response(status=200, data={
                     'status_text': 'ok',
@@ -2099,6 +2110,10 @@ class Administrator(APIView):
                     "site_description": site_description or '',
                     "administrator_id": ObjectId(administrator_id)
                 })
+                try:
+                    assign_unassigned_resources(administrator_id, apply=True)
+                except PyMongoError:
+                    logging.getLogger(__name__).warning("Could not assign existing site resources after site creation.")
                 return Response({'status_text': 'ok', 'status_code': 200})
             return Response({'status_text': 'check key', 'status_code': 401}, status=401)
 
@@ -2200,6 +2215,11 @@ class Administrator(APIView):
                 if not site:
                     return Response({'status_code': 400, 'status_text': 'Select a site belonging to your account.'}, status=400)
                 site_obj_id = site['_id']
+            if token_fields and not site_id:
+                site = first_site(administrator_id)
+                if site:
+                    site_obj_id = site['_id']
+
 
             current_time = time.time()
             screen_data = {
@@ -2346,6 +2366,10 @@ class Administrator(APIView):
                     "site_image_url": site_image_url
                 }
                 sites_collection.insert_one(site_data)
+                try:
+                    assign_unassigned_resources(administrator['_id'], apply=True)
+                except PyMongoError:
+                    logging.getLogger(__name__).warning("Could not assign existing site resources after site creation.")
                 return Response({'status_text': 'Registered Successfully', 'status_code': 200})
             return Response({'status_text': 'UnAuthorised', 'status_code': 401}, status=401)
 

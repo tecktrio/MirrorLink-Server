@@ -8,6 +8,7 @@ from pymongo import timeout
 from pymongo.errors import PyMongoError
 from rest_framework.response import Response
 
+from .billing import administrator_ids, count_administrator_mirrors, get_user_plan_limits
 from .models import mirror_collection
 from .site_scope import owned_site, site_references
 
@@ -48,7 +49,9 @@ def record_viewer_request(screen):
         return
 
 
-def get_site_analytics(data, owner_ids):
+def get_site_analytics(data, administrator):
+    owner_id = administrator['_id']
+    owner_ids = administrator_ids(owner_id)
     period = data.get('period', '7d')
     if not isinstance(period, str) or period not in PERIODS:
         return Response({'status_code': 400, 'status_text': 'Choose a supported date range.'}, status=400)
@@ -80,6 +83,18 @@ def get_site_analytics(data, owner_ids):
             {'mirror_name': 1, 'screen_type': 1},
         )
     }
+    used = len(screen_info)
+    tokens = sum(screen['screen_type'] == 'token' for screen in screen_info.values())
+    screen_limit = get_user_plan_limits(administrator)['max_mirrors']
+    account_used = count_administrator_mirrors(owner_id)
+    available = None if screen_limit is None else max(0, screen_limit - account_used)
+    elsewhere = max(0, account_used - used)
+    total_capacity = None if screen_limit is None else max(0, screen_limit - elsewhere)
+    capacity = {
+        'used': used, 'broadcasting': used - tokens, 'tokens': tokens,
+        'available': available, 'total': total_capacity,
+        'account_used': account_used, 'account_limit': screen_limit,
+    }
     totals = defaultdict(int)
     screen_buckets = defaultdict(lambda: defaultdict(int))
     buckets = {date_key(start + index * step): 0 for index in range(length)}
@@ -98,6 +113,6 @@ def get_site_analytics(data, owner_ids):
     screens.sort(key=lambda screen: (-screen['requests'], screen['name'].casefold(), screen['id']))
     return Response({
         'status_code': 200, 'status_text': 'ok', 'period': period, 'bucket': unit,
-        'total_requests': sum(buckets.values()), 'screens': screens,
+        'total_requests': sum(buckets.values()), 'screens': screens, 'capacity': capacity,
         'series': [{'time': point, 'requests': count} for point, count in buckets.items()],
     })

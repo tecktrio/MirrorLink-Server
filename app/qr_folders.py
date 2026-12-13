@@ -16,6 +16,7 @@ from s3_config import content_preview_url, stored_object_key
 from .billing import administrator_ids
 from .cloudfront import cloudfront_endpoint, cloudfront_signer, cloudfront_url
 from .models import content_collection, db, menus_collection
+from .site_resources import first_site
 from .site_scope import owned_site, site_references
 
 folders = db['qr_folders']
@@ -335,6 +336,7 @@ def manage_folders(data, service, administrator):
         if not folders.update_one(query, {'$set': fields}).matched_count:
             return error('QR folder not found.', 404)
     else:
+        site = site or first_site(owner_id)
         if site:
             fields['site_id'] = str(site['_id'])
         try:
