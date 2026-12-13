@@ -6,6 +6,7 @@ from rest_framework.response import Response
 
 from app.conductor import get_or_create_conductor
 from app.models import mirror_collection
+from app.site_scope import owned_site, site_references
 
 TOKEN_SERVICES = {'GetTokenScreens', 'SaveTokenTemplate', 'UpdateTokenNumber'}
 MAX_TOKEN_NUMBER = 999999
@@ -47,6 +48,7 @@ def screen_summary(screen):
     return {
         'id': str(screen['_id']), 'name': screen['mirror_name'],
         'description': screen.get('mirror_description', ''),
+        'site_id': str(screen['site_id']) if screen.get('site_id') is not None else None,
         'is_active': screen.get('is_active', True),
         'display': screen['token_display'],
     }
@@ -55,6 +57,11 @@ def screen_summary(screen):
 def manage_tokens(service, data, owner_ids):
     owner_query = {'administrator_id': {'$in': owner_ids}, 'screen_type': 'token'}
     if service == 'GetTokenScreens':
+        if data.get('site_id') is not None:
+            site = owned_site(data['site_id'], owner_ids)
+            if not site:
+                return reply(404, 'Site not found.')
+            owner_query['site_id'] = site_references(site)
         return reply(screens=[screen_summary(screen) for screen in mirror_collection.find(owner_query).sort('_id', -1)],
                      templates=list_templates(owner_ids))
     if service == 'SaveTokenTemplate':

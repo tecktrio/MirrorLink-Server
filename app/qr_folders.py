@@ -16,6 +16,7 @@ from s3_config import content_preview_url, stored_object_key
 from .billing import administrator_ids
 from .cloudfront import cloudfront_endpoint, cloudfront_signer, cloudfront_url
 from .models import content_collection, db, menus_collection
+from .site_scope import owned_site, site_references
 
 folders = db['qr_folders']
 PRIVATE_SERVICES = ('ListQrFolders', 'SaveQrFolder', 'DeleteQrFolder')
@@ -297,8 +298,14 @@ def manage_folders(data, service, administrator):
         return error('Please sign in.', 401)
     owner_id = administrator['_id']
     owner = {'administrator_id': owner_id}
+    site = None
+    if service in ('ListQrFolders', 'SaveQrFolder') and data.get('site_id') is not None:
+        site = owned_site(data['site_id'], administrator_ids(owner_id))
+        if not site:
+            return error('Site not found.', 404)
     if service == 'ListQrFolders':
-        return Response({'data': list(folders.find(owner, FOLDER_FIELDS).sort('updated_at', -1))})
+        query = {**owner, 'site_id': site_references(site)} if site else owner
+        return Response({'data': list(folders.find(query, FOLDER_FIELDS).sort('updated_at', -1))})
 
     id_ = data.get('folder_id')
     if not valid_folder_id(id_):
@@ -328,6 +335,8 @@ def manage_folders(data, service, administrator):
         if not folders.update_one(query, {'$set': fields}).matched_count:
             return error('QR folder not found.', 404)
     else:
+        if site:
+            fields['site_id'] = str(site['_id'])
         try:
             folders.update_one(query, {'$setOnInsert': fields}, upsert=True)
         except DuplicateKeyError:

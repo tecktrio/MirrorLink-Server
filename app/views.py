@@ -27,6 +27,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
 from .live_hls import playback_status, screen_update_status, timeline_snapshot
+from .site_scope import owned_site, site_references
 from .token_screens import TOKEN_SERVICES, manage_tokens, resolve_template, screen_summary, token_number
 from .media_library import register_media
 from .media_uploads import SERVICES as MEDIA_UPLOAD_SERVICES, media_upload
@@ -1239,7 +1240,9 @@ class Administrator(APIView):
 
             MyMirrors = mirror_collection.find(query)
             MyMirrors_list = [format_mirror_doc(mirror) for mirror in MyMirrors]
-            site_mirrors_count = len(MyMirrors_list)
+            site_mirrors_count = mirror_collection.count_documents({
+                'administrator_id': query['administrator_id'], 'site_id': query['site_id']
+            }) if site_id else len(MyMirrors_list)
             max_per_site = limits.get('mirrors_per_site', 1)
             max_total = limits.get('max_mirrors', 1)
             limit_reached = ((max_total is not None and total_mirrors >= max_total)
@@ -2190,24 +2193,17 @@ class Administrator(APIView):
             mirror_description = mirror_description.strip()
             mirror_height = request.data.get('height', '1080')
             mirror_width = request.data.get('width', '1920')
-            site_id = None if token_fields else request.data.get('site_id')
+            site_id = request.data.get('site_id')
 
             site_obj_id = None
             if site_id:
-                try:
-                    site_obj_id = ObjectId(site_id)
-                except Exception:
-                    site_obj_id = site_id
-
-                site = sites_collection.find_one({
-                    '_id': site_obj_id,
-                    'administrator_id': {'$in': administrator_ids(administrator_id)}
-                })
+                site = owned_site(site_id, administrator_ids(administrator_id))
                 if not site:
                     return Response({'status_code': 400, 'status_text': 'Select a site belonging to your account.'}, status=400)
+                site_obj_id = site['_id']
                 if limits['mirrors_per_site'] is not None and mirror_collection.count_documents({
                     'administrator_id': {'$in': administrator_ids(administrator_id)},
-                    'site_id': {'$in': [site_obj_id, str(site_obj_id)]}
+                    'site_id': site_references(site)
                 }) >= limits['mirrors_per_site']:
                     return Response({'status_code': 400, 'status_text': f"This plan allows up to {limits['mirrors_per_site']} mirror{'s' if limits['mirrors_per_site'] > 1 else ''} per site."}, status=400)
 
