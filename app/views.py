@@ -18,6 +18,7 @@ import shutil
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 from bson import ObjectId
+from pymongo import timeout
 from pymongo.errors import PyMongoError
 from django.conf import settings
 from django.core.cache import caches
@@ -179,6 +180,18 @@ def live_screen_poll(mirror_id):
         return response
 
 
+def record_viewer_heartbeat(mirror_id):
+    cache = caches['live_stream_status']
+    key = f'viewer-heartbeat:{mirror_id}'
+    if not cache.add(key, True, timeout=10):
+        return
+    try:
+        with timeout(0.1):
+            mirror_collection.update_one({'_id': mirror_id}, {'$max': {'last_viewer_seen_at': time.time()}})
+    except PyMongoError:
+        cache.delete(key)
+
+
 def owned_screen(mirror_id, owner_id):
     if not isinstance(mirror_id, str) or not mirror_id:
         return None
@@ -235,14 +248,14 @@ def format_mirror_doc(mirror_doc):
 
     # 3. Online status based on recent heartbeat/activity timestamp
     current_time = time.time()
-    last_active = m.get('last_active_timestamp') or 0
+    last_active = m.get('last_viewer_seen_at') or 0
     try:
         last_active = float(last_active)
     except (ValueError, TypeError):
         last_active = 0
     
-    # Mirror is considered actively online if it refreshed or pinged within 35 seconds
-    m['is_online'] = is_active and bool(last_active and (current_time - last_active < 35))
+    # Only successful viewer requests count as presence.
+    m['is_online'] = is_active and 0 <= current_time - last_active < 35
     return serialize_doc(m)
 
 
@@ -2550,10 +2563,8 @@ class Administrator(APIView):
                 return Response({'status_text': 'Mirror not found', 'status_code': 404}, status=404)
             
             current_time = time.time()
-            # Virtual screen is a default mirror that is always logged in and continuously running
-            mirror_collection.update_one({'_id': mirror.get('_id')}, {'$set': {'last_active_timestamp': current_time}})
-            last_active = current_time
-            is_online = True
+            last_active = mirror.get('last_viewer_seen_at') or mirror.get('last_active_timestamp', 0)
+            is_online = format_mirror_doc(mirror)['is_online']
 
             return Response({
                 'status_text': 'ok',
@@ -2679,10 +2690,7 @@ class Mirror(APIView):
             )
             if not mirror:
                 return Response({'status_text': message}, status=status)
-            if service != 'GetLiveStream':
-                mirror_collection.update_one(
-                    {'_id': mirror['_id']}, {'$set': {'last_active_timestamp': time.time()}}
-                )
+            record_viewer_heartbeat(mirror['_id'])
             record_viewer_request(mirror)
             if mirror.get('screen_type') == 'token':
                 return Response({

@@ -256,7 +256,7 @@ class Superadmin(APIView):
 
             screens_by_owner = {}
             online_by_owner = {}
-            for m in mirror_collection.find({}, {'administrator_id': 1, 'is_active': 1, 'status': 1, 'last_active_timestamp': 1}):
+            for m in mirror_collection.find({}, {'administrator_id': 1, 'is_active': 1, 'status': 1, 'last_viewer_seen_at': 1}):
                 oid = str(m.get('administrator_id') or '')
                 screens_by_owner[oid] = screens_by_owner.get(oid, 0) + 1
                 if format_mirror_doc(m).get('is_online'):
