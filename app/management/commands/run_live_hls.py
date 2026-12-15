@@ -463,6 +463,7 @@ class Channel:
             'state': state, 'available': available, 'updated': now, 'url': self.url,
             'manifest_issued': self.issued, 'generation': self.generation,
             'revision': self.published_revision,
+            'content_id': str(self.last_content_id) if available and self.last_content_id else None,
         }}})
         self.last_status = now
 

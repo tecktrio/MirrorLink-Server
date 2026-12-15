@@ -32,7 +32,8 @@ from .models import (
     sites_collection,
     users_collection,
 )
-from .playlist_content import MENU_ARTWORK_FIELDS, menu_as_content
+from .live_hls import playback_status
+from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_as_content
 from .site_resources import owner_references
 from .views import format_mirror_doc, serialize_doc, with_content_preview
 
@@ -109,13 +110,20 @@ def _safe_int(val, default, minimum=1, maximum=100):
         return default
 
 
+def _tenant_email(admin):
+    for value in (admin.get('email_id'), admin.get('email'), admin.get('username')):
+        if isinstance(value, str) and re.fullmatch(r'[^\s@?#]+@[^\s@?#]+', value.strip()):
+            return value.strip()
+    return ''
+
+
 def _sanitize_tenant(admin_doc):
     sub = dict(admin_doc.get('subscription') or {})
     plan = get_user_plan(admin_doc) or FREE_PLAN
     return {
         '_id': str(admin_doc['_id']),
         'username': admin_doc.get('username') or '',
-        'email': admin_doc.get('email') or '',
+        'email': _tenant_email(admin_doc),
         'full_name': admin_doc.get('full_name') or admin_doc.get('name') or admin_doc.get('username') or '',
         'phone': admin_doc.get('phone') or '',
         'is_superadmin': bool(admin_doc.get('is_superadmin')),
@@ -144,14 +152,14 @@ def _old_plan_summary(subscription):
 
 def _tenant_lookup_map(include_contact=False):
     mapping = {}
-    fields = {'username': 1, 'email': 1, 'full_name': 1, 'name': 1}
+    fields = {'username': 1, 'email': 1, 'email_id': 1, 'full_name': 1, 'name': 1}
     if include_contact:
         fields['phone'] = 1
     for admin in administrators_collection.find({}, fields):
         info = {
             '_id': str(admin['_id']),
             'name': admin.get('full_name') or admin.get('name') or admin.get('username') or admin.get('email') or 'Unknown',
-            'email': admin.get('email') or admin.get('username') or '',
+            'email': _tenant_email(admin),
         }
         if include_contact:
             info['phone'] = str(admin.get('phone') or '')
@@ -414,7 +422,8 @@ class Superadmin(APIView):
             if not isinstance(screen_id, str) or not screen_id or len(screen_id) > 120:
                 return Response({'status_code': 400, 'status_text': 'Valid mirror_id is required.'}, status=400)
             fields = ('mirror_name', 'mirror_description', 'screen_type', 'mirror_width', 'mirror_height',
-                      'is_active', 'status', 'last_viewer_seen_at', 'administrator_id', 'site_id')
+                      'is_active', 'status', 'last_viewer_seen_at', 'administrator_id', 'site_id',
+                      'token_display', 'live_hls', 'playback_state')
             mirror = mirror_collection.find_one({'_id': {'$in': owner_references(screen_id)}},
                                                 {field: 1 for field in fields})
             if not mirror:
@@ -423,7 +432,7 @@ class Superadmin(APIView):
             owner_id = mirror.get('administrator_id')
             owner = administrators_collection.find_one(
                 {'_id': {'$in': owner_references(owner_id)}},
-                {'username': 1, 'email': 1, 'phone': 1, 'full_name': 1, 'name': 1},
+                {'username': 1, 'email': 1, 'email_id': 1, 'phone': 1, 'full_name': 1, 'name': 1},
             ) if owner_id else None
             site_id = mirror.get('site_id')
             site = sites_collection.find_one(
@@ -440,10 +449,29 @@ class Superadmin(APIView):
                 tenant = {
                     '_id': str(owner['_id']),
                     'name': owner.get('full_name') or owner.get('name') or owner.get('username') or owner.get('email') or 'Unnamed account',
-                    'email': owner.get('email') or owner.get('username') or '',
+                    'email': _tenant_email(owner),
                     'phone': str(owner.get('phone') or ''),
                 }
-            return Response({'status_code': 200, 'status_text': 'ok', 'screen': screen, 'tenant': tenant})
+            playback = {'checked_at': time.time(), 'state': 'offline'}
+            if screen['is_online']:
+                if screen['screen_type'] == 'token':
+                    display = mirror.get('token_display') or {}
+                    playback.update(state='token', number=display.get('number'),
+                                    template=(display.get('template') or {}).get('name'))
+                else:
+                    live = playback_status(mirror)
+                    playback['state'] = live['state']
+                    if live['available']:
+                        playback['state'] = 'paused' if mirror.get('playback_state') == 'paused' else 'live'
+                        content_id = (mirror.get('live_hls') or {}).get('content_id')
+                        if content_id and ObjectId.is_valid(content_id):
+                            content = find_playlist_content(ObjectId(content_id), owner_id)
+                            playback['content'] = {
+                                'title': (content or {}).get('content_title') or 'Untitled content',
+                                'format': (content or {}).get('content_format') or '',
+                            }
+            return Response({'status_code': 200, 'status_text': 'ok', 'screen': screen,
+                             'tenant': tenant, 'playback': playback})
 
         if service == 'ListAllScreens':
             search = str(request.data.get('search') or '').strip().lower()

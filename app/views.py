@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import BoundedSemaphore, Lock
 from bson import ObjectId
+from google.auth.exceptions import TransportError
 from pymongo import timeout
 from pymongo.errors import PyMongoError
 from django.conf import settings
@@ -30,6 +31,7 @@ from django.views import View
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
+from .google_login import authenticate_google_tenant, google_client_id, google_tenant_login_key
 from .live_hls import playback_status, screen_update_status, timeline_snapshot
 from .site_analytics import get_site_analytics, record_viewer_request
 from .site_resources import assign_unassigned_resources, first_site
@@ -698,6 +700,26 @@ class Administrator(APIView):
                 return Response({'status_text': 'ok', 'status_code': 200, 'login_key': login_key,
                                  'plan_active': plan_is_active(administrator)})
             return Response({'status_text': 'UnAuthorised', 'status_code': 401}, status=401)
+
+        elif service == 'GetGoogleLoginConfig':
+            return Response({'status_code': 200, 'client_id': google_client_id()})
+
+        elif service == 'LoginWithGoogle':
+            client_id = google_client_id()
+            if not client_id:
+                return Response({'status_code': 503, 'status_text': 'Google sign-in is unavailable.'}, status=503)
+            if request.content_type.split(';', 1)[0].strip().lower() != 'application/json':
+                return Response({'status_code': 415, 'status_text': 'JSON is required.'}, status=415)
+            try:
+                tenant = authenticate_google_tenant(request.data.get('credential'), client_id)
+            except TransportError:
+                return Response({'status_code': 503, 'status_text': 'Google sign-in is temporarily unavailable.'}, status=503)
+            login_key = google_tenant_login_key(tenant) if tenant else None
+            if not login_key:
+                return Response({'status_code': 401, 'status_text':
+                                 'Google could not sign you in. Use your ScreenPilot email and password or create an account.'}, status=401)
+            return Response({'status_code': 200, 'status_text': 'ok', 'login_key': login_key,
+                             'email': tenant['email_id'], 'plan_active': plan_is_active(tenant)})
 
         elif service == 'request_otp':
             email = (request.data.get('email') or '').lower().strip()
