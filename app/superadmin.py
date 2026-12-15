@@ -33,6 +33,7 @@ from .models import (
     users_collection,
 )
 from .playlist_content import MENU_ARTWORK_FIELDS, menu_as_content
+from .site_resources import owner_references
 from .views import format_mirror_doc, serialize_doc, with_content_preview
 
 TOKEN_TTL_SECONDS = 86400  # 24 hours
@@ -131,14 +132,29 @@ def _sanitize_tenant(admin_doc):
     }
 
 
-def _tenant_lookup_map():
+def _old_plan_summary(subscription):
+    return {
+        'plan_id': subscription['plan_id'],
+        'name': 'Old',
+        'amount': subscription.get('amount') or 0,
+        'currency': subscription.get('currency') or 'INR',
+        'period': subscription.get('period') or 'monthly',
+    }
+
+
+def _tenant_lookup_map(include_contact=False):
     mapping = {}
-    for admin in administrators_collection.find({}, {'username': 1, 'email': 1, 'full_name': 1, 'name': 1}):
+    fields = {'username': 1, 'email': 1, 'full_name': 1, 'name': 1}
+    if include_contact:
+        fields['phone'] = 1
+    for admin in administrators_collection.find({}, fields):
         info = {
             '_id': str(admin['_id']),
             'name': admin.get('full_name') or admin.get('name') or admin.get('username') or admin.get('email') or 'Unknown',
             'email': admin.get('email') or admin.get('username') or '',
         }
+        if include_contact:
+            info['phone'] = str(admin.get('phone') or '')
         mapping[str(admin['_id'])] = info
     return mapping
 
@@ -206,22 +222,36 @@ class Superadmin(APIView):
 
             active_paid_subs = 0
             estimated_mrr_inr = 0.0
-            plan_breakdown = {}
+            catalog = {plan['plan_id']: plan for plan in _all_db_plans() if plan.get('plan_id')}
+            plan_breakdown = {
+                plan_id: {'plan_id': plan_id, 'name': plan['name'], 'count': 0, 'amount': plan.get('amount', 0)}
+                for plan_id, plan in catalog.items() if plan.get('is_active') is not False
+            }
+            old_count = 0
             tenant_rows = []
             for a in admins:
                 t = _sanitize_tenant(a)
-                pid = t['plan']['plan_id'] or 'unknown'
-                pname = t['plan']['name'] or pid
-                if pid not in plan_breakdown:
-                    plan_breakdown[pid] = {'plan_id': pid, 'name': pname, 'count': 0, 'amount': t['plan']['amount']}
-                plan_breakdown[pid]['count'] += 1
-
                 sub = a.get('subscription') or {}
+                stored_id = sub.get('plan_id')
+                if stored_id and stored_id not in catalog:
+                    old_count += 1
+                    t['plan'] = _old_plan_summary(sub)
+                else:
+                    plan_id = stored_id or t['plan']['plan_id']
+                    plan = catalog.get(plan_id) or t['plan']
+                    row = plan_breakdown.setdefault(plan_id, {
+                        'plan_id': plan_id, 'name': plan['name'], 'count': 0, 'amount': plan['amount'],
+                    })
+                    row['count'] += 1
+
                 sub_active = sub.get('status') == 'active' and (not sub.get('current_end') or sub['current_end'] > now)
                 if sub_active and float(t['plan']['amount'] or 0) > 0:
                     active_paid_subs += 1
                     estimated_mrr_inr += float(t['plan']['amount'] or 0)
                 tenant_rows.append(t)
+
+            if old_count:
+                plan_breakdown[None] = {'plan_id': None, 'name': 'Old', 'count': old_count, 'amount': None}
 
             tenant_rows.sort(key=lambda x: str(x.get('created_at') or x['_id']), reverse=True)
             return Response({
@@ -330,10 +360,16 @@ class Superadmin(APIView):
                 if entry:
                     menus.append(serialize_doc(entry))
 
+            tenant = _sanitize_tenant(admin)
+            subscription = admin.get('subscription') or {}
+            stored_id = subscription.get('plan_id')
+            if stored_id and not any(plan.get('plan_id') == stored_id for plan in _all_db_plans()):
+                tenant['plan'] = _old_plan_summary(subscription)
+
             return Response({
                 'status_code': 200,
                 'status_text': 'ok',
-                'tenant': _sanitize_tenant(admin),
+                'tenant': tenant,
                 'sites': sites,
                 'screens': screens,
                 'contents': contents,
@@ -373,6 +409,42 @@ class Superadmin(APIView):
             refreshed = administrators_collection.find_one({'_id': admin['_id']})
             return Response({'status_code': 200, 'status_text': 'Subscription updated.', 'tenant': _sanitize_tenant(refreshed)})
 
+        if service == 'GetScreenDetails':
+            screen_id = request.data.get('mirror_id')
+            if not isinstance(screen_id, str) or not screen_id or len(screen_id) > 120:
+                return Response({'status_code': 400, 'status_text': 'Valid mirror_id is required.'}, status=400)
+            fields = ('mirror_name', 'mirror_description', 'screen_type', 'mirror_width', 'mirror_height',
+                      'is_active', 'status', 'last_viewer_seen_at', 'administrator_id', 'site_id')
+            mirror = mirror_collection.find_one({'_id': {'$in': owner_references(screen_id)}},
+                                                {field: 1 for field in fields})
+            if not mirror:
+                return Response({'status_code': 404, 'status_text': 'Screen not found.'}, status=404)
+
+            owner_id = mirror.get('administrator_id')
+            owner = administrators_collection.find_one(
+                {'_id': {'$in': owner_references(owner_id)}},
+                {'username': 1, 'email': 1, 'phone': 1, 'full_name': 1, 'name': 1},
+            ) if owner_id else None
+            site_id = mirror.get('site_id')
+            site = sites_collection.find_one(
+                {'_id': {'$in': owner_references(site_id)}}, {'site_name': 1},
+            ) if site_id else None
+            formatted = format_mirror_doc(mirror)
+            screen = {key: formatted.get(key) for key in (
+                '_id', 'mirror_name', 'mirror_description', 'screen_type', 'mirror_width', 'mirror_height',
+                'is_online', 'is_active', 'last_viewer_seen_at',
+            )}
+            screen['site_name'] = (site or {}).get('site_name') or 'Unassigned'
+            tenant = None
+            if owner:
+                tenant = {
+                    '_id': str(owner['_id']),
+                    'name': owner.get('full_name') or owner.get('name') or owner.get('username') or owner.get('email') or 'Unnamed account',
+                    'email': owner.get('email') or owner.get('username') or '',
+                    'phone': str(owner.get('phone') or ''),
+                }
+            return Response({'status_code': 200, 'status_text': 'ok', 'screen': screen, 'tenant': tenant})
+
         if service == 'ListAllScreens':
             search = str(request.data.get('search') or '').strip().lower()
             status_filter = str(request.data.get('status_filter') or 'all').strip().lower()
@@ -380,7 +452,8 @@ class Superadmin(APIView):
             page = _safe_int(request.data.get('page'), 1, 1, 10000)
             limit = _safe_int(request.data.get('limit'), 30, 1, 200)
 
-            tenants = _tenant_lookup_map()
+            presence_only = request.data.get('presence_only') is True
+            tenants = _tenant_lookup_map(include_contact=presence_only)
             sites = _site_lookup_map()
             items = []
             for m in mirror_collection.find({}).sort('_id', -1):
@@ -398,6 +471,8 @@ class Superadmin(APIView):
 
                 if status_filter == 'online' and not fm.get('is_online'):
                     continue
+                if status_filter == 'offline' and (not fm.get('is_active') or fm.get('is_online')):
+                    continue
                 if status_filter == 'active' and not fm.get('is_active'):
                     continue
                 if status_filter == 'inactive' and fm.get('is_active'):
@@ -406,6 +481,14 @@ class Superadmin(APIView):
                     haystack = f"{fm.get('mirror_name', '')} {fm.get('_id', '')} {fm['tenant_name']} {fm['tenant_email']} {fm['site_name']}".lower()
                     if search not in haystack:
                         continue
+                if presence_only:
+                    fm = {
+                        key: fm.get(key) for key in (
+                            '_id', 'mirror_name', 'screen_type', 'site_name', 'tenant_id',
+                            'tenant_name', 'tenant_email', 'last_viewer_seen_at',
+                        )
+                    }
+                    fm['tenant_phone'] = owner.get('phone', '')
                 items.append(fm)
 
             total = len(items)
@@ -441,6 +524,19 @@ class Superadmin(APIView):
 
             tenants = _tenant_lookup_map()
             items = []
+            start = (page - 1) * limit
+            total = 0
+
+            def collect(item, owner_id, owner, preview=False):
+                nonlocal total
+                if start <= total < start + limit:
+                    doc = serialize_doc(with_content_preview(item) if preview else item)
+                    doc['tenant_id'] = owner_id
+                    doc['tenant_name'] = owner['name']
+                    doc['tenant_email'] = owner['email']
+                    items.append(doc)
+                total += 1
+
             for c in content_collection.find({}).sort('_id', -1):
                 owner_id = str(c.get('administrator_id') or '')
                 if tenant_id and owner_id != tenant_id:
@@ -460,11 +556,7 @@ class Superadmin(APIView):
                     haystack = f"{title} {fmt} {owner['name']} {owner['email']}".lower()
                     if search not in haystack:
                         continue
-                doc = serialize_doc(with_content_preview(c))
-                doc['tenant_id'] = owner_id
-                doc['tenant_name'] = owner['name']
-                doc['tenant_email'] = owner['email']
-                items.append(doc)
+                collect(c, owner_id, owner, preview=True)
 
             if format_filter in ('all', 'menus'):
                 for mn in menus_collection.find({}, MENU_ARTWORK_FIELDS).sort('_id', -1):
@@ -479,21 +571,15 @@ class Superadmin(APIView):
                         haystack = f"{entry.get('content_title', '')} menu {owner['name']} {owner['email']}".lower()
                         if search not in haystack:
                             continue
-                    doc = serialize_doc(entry)
-                    doc['tenant_id'] = owner_id
-                    doc['tenant_name'] = owner['name']
-                    doc['tenant_email'] = owner['email']
-                    items.append(doc)
+                    collect(entry, owner_id, owner)
 
-            total = len(items)
-            start = (page - 1) * limit
             return Response({
                 'status_code': 200,
                 'status_text': 'ok',
                 'total': total,
                 'page': page,
                 'limit': limit,
-                'data': items[start:start + limit],
+                'data': items,
             })
 
         if service == 'DeleteContentAsSuperadmin':

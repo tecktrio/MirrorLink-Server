@@ -15,8 +15,9 @@ import urllib.parse
 import requests
 import subprocess
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from bson import ObjectId
 from pymongo import timeout
 from pymongo.errors import PyMongoError
@@ -180,15 +181,33 @@ def live_screen_poll(mirror_id):
         return response
 
 
+viewer_heartbeat_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='viewer-heartbeat')
+viewer_heartbeat_slots = BoundedSemaphore(64)
+
+
+def write_viewer_heartbeat(mirror_id, seen_at, cache, key):
+    try:
+        with timeout(3):
+            mirror_collection.update_one({'_id': mirror_id}, {'$max': {'last_viewer_seen_at': seen_at}})
+    except PyMongoError:
+        cache.delete(key)
+    finally:
+        viewer_heartbeat_slots.release()
+
+
 def record_viewer_heartbeat(mirror_id):
     cache = caches['live_stream_status']
     key = f'viewer-heartbeat:{mirror_id}'
     if not cache.add(key, True, timeout=10):
         return
+    if not viewer_heartbeat_slots.acquire(blocking=False):
+        cache.delete(key)
+        return
+    # Keep heartbeat persistence off the playback response path.
     try:
-        with timeout(0.1):
-            mirror_collection.update_one({'_id': mirror_id}, {'$max': {'last_viewer_seen_at': time.time()}})
-    except PyMongoError:
+        viewer_heartbeat_executor.submit(write_viewer_heartbeat, mirror_id, time.time(), cache, key)
+    except RuntimeError:
+        viewer_heartbeat_slots.release()
         cache.delete(key)
 
 
