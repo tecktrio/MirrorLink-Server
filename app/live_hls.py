@@ -71,6 +71,7 @@ def screen_update_status(mirror):
     job = mirror.get('hls_publish') or {}
     live = mirror.get('live_hls') or {}
     timeline = mirror.get('hls_timeline') or {}
+    published_at = mirror.get('last_published_at') or timeline.get('published_at')
     delivery = None
     if job.get('state') == 'ready' and timeline.get('revision') == job.get('id'):
         if mirror.get('is_active') is False or str(mirror.get('status', '')).lower() in ('inactive', 'disabled'):
@@ -105,7 +106,8 @@ def screen_update_status(mirror):
         'stage': job.get('stage'),
         'quality': job.get('quality'),
         'failedItemId': job.get('failed_item_id'),
-        'lastUpdatedAt': mirror.get('last_published_at') or timeline.get('published_at'),
+        'lastUpdatedAt': published_at or mirror.get('last_publish_confirmed_at'),
+        'lastUpdatedAtIsConfirmation': not published_at and bool(mirror.get('last_publish_confirmed_at')),
     }
 
 

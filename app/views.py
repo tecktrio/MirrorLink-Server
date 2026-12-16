@@ -33,7 +33,7 @@ from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
 from .google_login import authenticate_google_tenant, google_client_id, google_tenant_login_key
 from .google_mobile_login import poll_mobile_google, start_mobile_google
-from .live_hls import playback_status, screen_update_status, timeline_snapshot
+from .live_hls import playback_status, program_date, screen_update_status, timeline_snapshot
 from .site_analytics import get_site_analytics, record_viewer_request
 from .site_resources import assign_unassigned_resources, first_site
 from .site_scope import owned_site, site_references
@@ -2564,6 +2564,27 @@ class Administrator(APIView):
                 return Response({'status_text': 'Screen not found.'}, status=404)
             if mirror.get('screen_type') == 'token':
                 return Response({'status_code': 400, 'status_text': 'Token screens update from the Tokens page.'}, status=400)
+            # Older workers did not store a completion time. Record when the API
+            # first confirms that their published revision is ready.
+            publish = mirror.get('hls_publish') or {}
+            published_timeline = mirror.get('hls_timeline') or {}
+            revision = publish.get('id')
+            if (revision and publish.get('state') == 'ready' and published_timeline.get('revision') == revision
+                    and not (mirror.get('last_published_at') or mirror.get('last_publish_confirmed_at')
+                             or published_timeline.get('published_at'))):
+                confirmed_at = program_date(time.time())
+                recorded = mirror_collection.update_one(
+                    {'_id': mirror['_id'], 'hls_publish.id': revision, 'hls_publish.state': 'ready',
+                     'hls_timeline.revision': revision, 'hls_timeline.published_at': None,
+                     'last_published_at': None, 'last_publish_confirmed_at': None},
+                    {'$set': {'last_publish_confirmed_at': confirmed_at}},
+                )
+                if recorded.modified_count:
+                    mirror['last_publish_confirmed_at'] = confirmed_at
+                else:
+                    mirror = mirror_collection.find_one({'_id': mirror['_id']})
+                    if not mirror:
+                        return Response({'status_text': 'Screen not found.'}, status=404)
             if service == 'UpdateScreen':
                 if not plan_is_active(administrator):
                     return Response({'status_text': 'Activate a subscription to publish this screen.'}, status=402)
