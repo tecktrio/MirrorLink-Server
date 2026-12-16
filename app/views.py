@@ -32,6 +32,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
 from .google_login import authenticate_google_tenant, google_client_id, google_tenant_login_key
+from .google_mobile_login import poll_mobile_google, start_mobile_google
 from .live_hls import playback_status, screen_update_status, timeline_snapshot
 from .site_analytics import get_site_analytics, record_viewer_request
 from .site_resources import assign_unassigned_resources, first_site
@@ -42,7 +43,7 @@ from .media_uploads import SERVICES as MEDIA_UPLOAD_SERVICES, media_upload
 from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_as_content
 from .screen_pairing import claim_pairing, pairing_status, start_pairing
 from .qr_folders import PRIVATE_SERVICES, manage_folders, public_folder
-from .billing import PLAN, administrator_ids, count_administrator_mirrors, count_administrator_sites, get_user_plan_limits, get_user_plan
+from .billing import PLAN, plan_is_active, administrator_ids, count_administrator_mirrors, count_administrator_sites, get_user_plan_limits, get_user_plan
 from .thumbnails import create_and_store_thumbnail, ensure_content_thumbnail_async
 from s3_config import upload_file_to_s3, delete_file_from_s3, content_preview_url
 
@@ -65,18 +66,6 @@ def get_owner_by_admin_id(administrator_id):
     except Exception:
         pass
     return administrators_collection.find_one({'$or': queries})
-
-
-def plan_is_active(user):
-    if not user:
-        return False
-    subscription = user.get('subscription', {})
-    status = subscription.get('status')
-    plan_id = subscription.get('plan_id')
-    if plan_id == 'mirrorlink-free-monthly':
-        return True
-    end = subscription.get('current_end')
-    return bool(plan_id and status == 'active' and (not end or end > time.time()))
 
 
 def send_email_otp(email, purpose):
@@ -700,6 +689,12 @@ class Administrator(APIView):
                 return Response({'status_text': 'ok', 'status_code': 200, 'login_key': login_key,
                                  'plan_active': plan_is_active(administrator)})
             return Response({'status_text': 'UnAuthorised', 'status_code': 401}, status=401)
+
+        elif service == 'StartMobileGoogleLogin':
+            return start_mobile_google()
+
+        elif service == 'PollMobileGoogleLogin':
+            return poll_mobile_google(request.data.get('state'), request.data.get('poll_key'))
 
         elif service == 'GetGoogleLoginConfig':
             return Response({'status_code': 200, 'client_id': google_client_id()})

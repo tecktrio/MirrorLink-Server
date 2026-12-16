@@ -1,7 +1,11 @@
 """Verify Google credentials and sign in existing ScreenPilot tenants."""
+import json
 import os
 import re
 import secrets
+from pathlib import Path
+
+from django.conf import settings
 
 from google.auth.exceptions import GoogleAuthError, TransportError
 from google.auth.transport.requests import Request
@@ -12,7 +16,25 @@ from .models import administrators_collection
 
 
 def google_client_id():
-    return os.getenv('GOOGLE_TENANT_CLIENT_ID', '').strip()
+    return os.getenv('GOOGLE_TENANT_CLIENT_ID', '').strip() or google_web_credentials().get('client_id', '')
+
+
+def google_web_credentials():
+    path = os.getenv('GOOGLE_TENANT_CLIENT_SECRET_FILE', '').strip()
+    root = Path(settings.BASE_DIR)
+    paths = [root / path] if path else sorted(root.glob('client_secret*.apps.googleusercontent.com.json'))
+    if len(paths) != 1:
+        return {}
+    try:
+        credentials = json.loads(paths[0].read_text(encoding='utf-8'))['web']
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if not isinstance(credentials, dict) or not all(
+        isinstance(credentials.get(key), str) and credentials[key]
+        for key in ('client_id', 'client_secret')
+    ):
+        return {}
+    return credentials
 
 
 def authenticate_google_tenant(credential, client_id):

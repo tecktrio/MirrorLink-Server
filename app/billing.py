@@ -436,6 +436,18 @@ def activate_user_subscription(admin_id, plan=None, order_id=None, payment_id=No
     return sub_data
 
 
+def plan_is_active(user):
+    if not user:
+        return False
+    subscription = user.get('subscription', {})
+    status = subscription.get('status')
+    plan_id = subscription.get('plan_id')
+    if plan_id == 'mirrorlink-free-monthly':
+        return True
+    end = subscription.get('current_end')
+    return bool(plan_id and status == 'active' and (not end or end > time.time()))
+
+
 class Billing(APIView):
     """Handle the plan catalog, currency conversion, and Razorpay subscriptions."""
 

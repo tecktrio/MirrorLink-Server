@@ -3,6 +3,7 @@
 *.env
 .env.local
 firebase_key.json
+client_secret*.json
 /venv/
 local_db.json
 
