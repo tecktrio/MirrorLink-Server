@@ -105,7 +105,7 @@ def screen_update_status(mirror):
         'stage': job.get('stage'),
         'quality': job.get('quality'),
         'failedItemId': job.get('failed_item_id'),
-        'lastUpdatedAt': timeline.get('published_at'),
+        'lastUpdatedAt': mirror.get('last_published_at') or timeline.get('published_at'),
     }
 
 
