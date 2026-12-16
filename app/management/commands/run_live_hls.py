@@ -403,7 +403,7 @@ class Channel:
                 or timeline_qualities(previous_timeline) != self.publish_qualities,
             }
             mirror_collection.update_one(progress_filter, {'$set': {
-                'hls_timeline': snapshot,
+                'hls_timeline': {**snapshot, 'published_at': program_date(time.time())},
                 'hls_publish': updated_job,
             }})
         except Exception as error:

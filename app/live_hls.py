@@ -70,8 +70,9 @@ def timeline_snapshot(mirror):
 def screen_update_status(mirror):
     job = mirror.get('hls_publish') or {}
     live = mirror.get('live_hls') or {}
+    timeline = mirror.get('hls_timeline') or {}
     delivery = None
-    if job.get('state') == 'ready' and (mirror.get('hls_timeline') or {}).get('revision') == job.get('id'):
+    if job.get('state') == 'ready' and timeline.get('revision') == job.get('id'):
         if mirror.get('is_active') is False or str(mirror.get('status', '')).lower() in ('inactive', 'disabled'):
             delivery = 'inactive'
         elif job.get('active_count') == 0:
@@ -104,6 +105,7 @@ def screen_update_status(mirror):
         'stage': job.get('stage'),
         'quality': job.get('quality'),
         'failedItemId': job.get('failed_item_id'),
+        'lastUpdatedAt': timeline.get('published_at'),
     }
 
 

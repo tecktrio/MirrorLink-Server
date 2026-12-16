@@ -158,7 +158,8 @@ def poll_mobile_google(state, key):
         login_key = google_tenant_login_key(tenant) if tenant else None
         if login_key:
             return _api(200, 'ok', login_key=login_key, plan_active=plan_is_active(tenant))
-    return _api(401, 'Google could not sign you in. Use your ScreenPilot email and password or try again.')
+    return _api(401, 'We couldn’t find a ScreenPilot account for the Google account you selected. '
+                'Check which account you selected or create a new ScreenPilot account.')
 
 
 def _browser_headers(response):

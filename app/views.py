@@ -712,7 +712,8 @@ class Administrator(APIView):
             login_key = google_tenant_login_key(tenant) if tenant else None
             if not login_key:
                 return Response({'status_code': 401, 'status_text':
-                                 'Google could not sign you in. Use your ScreenPilot email and password or create an account.'}, status=401)
+                                 'We couldn’t find a ScreenPilot account for the Google account you selected. '
+                                 'Check which account you selected or create a new ScreenPilot account.'}, status=401)
             return Response({'status_code': 200, 'status_text': 'ok', 'login_key': login_key,
                              'email': tenant['email_id'], 'plan_active': plan_is_active(tenant)})
 
