@@ -37,7 +37,7 @@ from .live_hls import playback_status, program_date, screen_update_status, timel
 from .site_analytics import get_site_analytics, record_viewer_request
 from .site_resources import assign_unassigned_resources, first_site
 from .site_scope import owned_site, site_references
-from .token_screens import TOKEN_SERVICES, manage_tokens, resolve_template, screen_summary, token_number
+from .token_screens import TOKEN_SERVICES, manage_tokens, public_token_display, resolve_template, screen_summary, token_number
 from .media_library import register_media
 from .media_uploads import SERVICES as MEDIA_UPLOAD_SERVICES, media_upload
 from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_as_content
@@ -654,7 +654,7 @@ class Administrator(APIView):
             administrator = get_administrator(login_key) if isinstance(login_key, str) else None
             if not administrator:
                 return Response({'status_code': 401, 'status_text': 'Please sign in.'}, status=401)
-            return manage_tokens(service, request.data, administrator_ids(administrator['_id']))
+            return manage_tokens(service, request.data, administrator_ids(administrator['_id']), request.FILES)
 
         if service in MEDIA_UPLOAD_SERVICES:
             login_key = request.data.get('login_key')
@@ -2305,6 +2305,8 @@ class Administrator(APIView):
             mirror = mirror_collection.find_one({'_id': mirror_object_id})
             if not mirror or str(mirror.get('administrator_id')) != str(administrator['_id']):
                 return Response({'status_code': 404, 'status_text': 'Mirror not found'}, status=404)
+            if mirror.get('screen_type') == 'token':
+                return manage_tokens('DeleteTokenScreen', request.data, administrator_ids(administrator['_id']))
             try:
                 from app.conductor import get_or_create_conductor
                 get_or_create_conductor(mirror_object_id).publish('eligibility_status', {'status_code': 600, 'status_text': 'Mirror deleted'}, retain=True)
@@ -2756,7 +2758,7 @@ class Mirror(APIView):
                     'mirror_id': str(mirror['_id']),
                     'mirror_name': mirror.get('mirror_name', ''),
                     'screen_type': 'token',
-                    'token_display': mirror['token_display'],
+                    'token_display': public_token_display(mirror),
                     'mqtt_url': os.getenv('MIRRORLINK_MQTT_WS_URL', ''),
                 }, headers={'Cache-Control': 'no-store'})
             return Response({

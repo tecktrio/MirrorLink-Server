@@ -7,7 +7,12 @@ from rest_framework.views import APIView
 
 from .models import administrators_collection, users_collection, plans_collection
 from .models import mirror_collection, sites_collection
-from .recurring_billing import RecurringBillingError, RazorpayWebhook, cancel_renewal, refresh_subscription, start_checkout, provider_plan_id, activate_free_plan
+from .recurring_billing import (
+    RecurringBillingError, RazorpayWebhook, activate_free_plan, cancel_for_plan_change,
+    cancel_renewal, prepare_existing_checkout, provider_plan_id, refresh_subscription,
+    requires_cancellation, start_checkout, validate_checkout_plan,
+)
+from .billing_notifications import notify_subscription
 
 SOURCE_APP_NAME = os.environ.get("BIGBURRY_SOURCE_APP", "mirrorlink").strip() or "mirrorlink"
 
@@ -443,7 +448,7 @@ def plan_is_active(user):
     status = subscription.get('status')
     plan_id = subscription.get('plan_id')
     if plan_id == 'mirrorlink-free-monthly':
-        return True
+        return status != 'cancelled'
     end = subscription.get('current_end')
     return bool(plan_id and status == 'active' and (not end or end > time.time()))
 
@@ -525,7 +530,7 @@ class Billing(APIView):
             except RecurringBillingError:
                 saved = dict(admin.get("subscription", {}))
             admin = {**admin, "subscription": saved}
-            is_active = (saved.get("status") == "active" and bool(saved.get("plan_id"))) or saved.get("plan_id") == FREE_PLAN["plan_id"]
+            is_active = (saved.get("status") == "active" and bool(saved.get("plan_id"))) or (saved.get("plan_id") == FREE_PLAN["plan_id"] and saved.get("status") != "cancelled")
 
             # Check if active subscription has passed current_end
             current_end = saved.get("current_end")
@@ -540,19 +545,20 @@ class Billing(APIView):
                         order_id="free_renew",
                         payment_id="free_tier"
                     )
+                    notify_subscription(admin, saved, "renewed")
                     is_active = True
                 else:
-                    saved["status"] = "expired"
-                    is_active = False
-                    administrators_collection.update_one(
-                        {"_id": admin["_id"]},
-                        {"$set": {"subscription.status": "expired"}}
-                    )
-                    users_collection.update_one(
-                        {"_id": admin["_id"]},
-                        {"$set": {"subscription.status": "expired"}}
-                    )
+                    identity = {"_id": admin["_id"], "subscription": saved}
+                    update = {"$set": {"subscription.status": "expired"}}
+                    if administrators_collection.update_one(identity, update).matched_count:
+                        users_collection.update_one(identity, update)
+                        saved = {**saved, "status": "expired"}
+                    else:
+                        latest = administrators_collection.find_one({"_id": admin["_id"]}) or {}
+                        saved = latest.get("subscription") or {}
+                    is_active = plan_is_active({"subscription": saved})
 
+            admin = {**admin, "subscription": saved}
             current_plan = get_user_plan(admin) or get_current_plan()
             if saved.get("razorpay_subscription_id") and saved.get("plan_id") == current_plan["plan_id"]:
                 current_plan = {**current_plan, "amount": saved.get("amount", current_plan["amount"])}
@@ -583,9 +589,26 @@ class Billing(APIView):
                 chosen_plan = get_plan_by_id(plan_id) if isinstance(plan_id, str) else None
                 if chosen_plan is None or chosen_plan.get("is_active") is False:
                     return error_response("Choose a valid plan.", 400)
+                refresh_subscription(admin)
+                admin = administrators_collection.find_one({"_id": admin["_id"]})
+                if not admin:
+                    return error_response("Sign in to manage your subscription.", 401)
+                current = admin.get("subscription") or {}
+                validated_checkout = None
+                if requires_cancellation(current, chosen_plan["plan_id"]):
+                    expected = {key: current.get(key) for key in ("plan_id", "razorpay_subscription_id", "current_start")}
+                    if request.data.get("cancel_current") != expected:
+                        return Response({"status_code": 409, "status_text": "Unsubscribe from your current plan to continue.",
+                                         "cancel_current": expected, "current_plan_name": current.get("plan_name")},
+                                        status=409)
+                    if chosen_plan["requires_checkout"]:
+                        validated_checkout = validate_checkout_plan(chosen_plan)
+                    prepare_existing_checkout(admin)
+                    admin = cancel_for_plan_change(admin, current)
                 if chosen_plan["requires_checkout"]:
-                    checkout = start_checkout(admin, chosen_plan, current_plan=get_user_plan(admin))
+                    checkout = start_checkout(admin, chosen_plan, validated_checkout)
                     return Response({"status_code": 200, "plan": chosen_plan, **checkout})
+                prepare_existing_checkout(admin)
                 subscription = activate_free_plan(admin, chosen_plan)
                 return Response({
                     "status_code": 200,

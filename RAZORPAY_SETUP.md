@@ -23,4 +23,6 @@ RAZORPAY_WEBHOOK_SECRET=...
 
 Configure Razorpay subscription webhooks at `https://screenpilot.bigburry.com/api/RazorpayWebhook`. Enable subscription authentication, activation, charge, pending, halted, paused, resumed, cancelled and completed events. The API verifies the webhook signature and retrieves the subscription from Razorpay before updating account access.
 
-Test all three prices with Razorpay test-mode credentials, including authorization, renewal and cancellation. Keep webhook secrets and plan IDs specific to the credential environment. Paid checkout uses a hosted Razorpay link and the provider's 120-cycle subscription schedule. Cancellation stops renewal at the end of the current cycle. Existing zero-price accounts keep their legacy access until they authorize a new plan.
+Test all three prices with Razorpay test-mode credentials, including authorization, renewal, cancellation, and switching to a lower-priced plan. Keep webhook secrets and plan IDs specific to the credential environment. **Stop autopay** ends renewal at the end of the current cycle. **Unsubscribe and continue** confirms an immediate cancellation before starting the replacement checkout.
+
+Configure the server's SMTP settings for subscription emails. Schedule `python manage.py send_billing_notices` periodically to retry messages that the mail server could not accept. Activation, renewal, cancellation, and completion notices use verified Razorpay subscription events. ScreenPilot also sends notices when users start a free plan or stop autopay.
