@@ -24,6 +24,7 @@ from pymongo.write_concern import WriteConcern
 
 from app.views import get_owner_by_admin_id, plan_is_active
 from app.conductor import MirrorConductor
+from app.freestreamer import OWNER_ID, SCREEN_TYPE
 from app.live_hls import manifest_key, program_date, segment_delivery, segment_url, signed_url, timeline_snapshot
 from app.models import mirror_collection
 from s3_config import (
@@ -420,7 +421,11 @@ class Channel:
             }})
 
     def inspect_timeline(self, mirror):
-        self.account_active = plan_is_active(get_owner_by_admin_id(mirror.get('administrator_id')))
+        self.account_active = (
+            mirror.get('administrator_id') == OWNER_ID
+            if mirror.get('screen_type') == SCREEN_TYPE
+            else plan_is_active(get_owner_by_admin_id(mirror.get('administrator_id')))
+        )
         self.eligible = (
             self.account_active and mirror.get('is_active') is not False
             and str(mirror.get('status', '')).lower() not in ('inactive', 'disabled')

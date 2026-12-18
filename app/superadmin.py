@@ -33,6 +33,7 @@ from .models import (
     users_collection,
 )
 from .live_hls import playback_status
+from . import freestreamer
 from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_as_content
 from .site_resources import owner_references
 from .views import format_mirror_doc, serialize_doc, with_content_preview
@@ -73,9 +74,9 @@ def _authenticate_credentials(email, password):
     if not email_norm or not raw_password:
         return None
 
-    env_email = (os.environ.get('SUPERADMIN_EMAIL') or 'admin').strip().lower()
-    env_password = os.environ.get('SUPERADMIN_PASSWORD') or 'admin'
-    if email_norm == env_email and hmac.compare_digest(raw_password, env_password):
+    env_email = (os.environ.get('SUPERADMIN_EMAIL') or '').strip().lower()
+    env_password = os.environ.get('SUPERADMIN_PASSWORD')
+    if env_password and email_norm == env_email and hmac.compare_digest(raw_password, env_password):
         return {'email': env_email, 'name': os.environ.get('SUPERADMIN_NAME', 'Superadmin'), 'role': 'superadmin'}
 
     admin = administrators_collection.find_one({
@@ -207,6 +208,14 @@ class Superadmin(APIView):
         session = _get_superadmin(request)
         if not session:
             return Response({'status_code': 401, 'status_text': 'Superadmin authentication required.'}, status=401)
+
+        if service in (
+            'ListFreeStreamer', 'InitializeFreeStreamer', 'UploadFreeStreamerMedia',
+            'SaveFreeStreamerDraft', 'PublishFreeStreamer', 'SetFreeStreamerActive',
+        ):
+            if not os.environ.get('SUPERADMIN_SECRET'):
+                return freestreamer.response(503, 'Configure SUPERADMIN_SECRET to manage FreeStreamer.')
+            return freestreamer.manage(service, request)
 
         if service == 'VerifySession':
             return Response({'status_code': 200, 'status_text': 'ok', 'admin': session})
@@ -536,7 +545,7 @@ class Superadmin(APIView):
                 return Response({'status_code': 400, 'status_text': 'Valid mirror_id is required.'}, status=400)
             is_active = bool(request.data.get('is_active'))
             result = mirror_collection.update_one(
-                {'_id': ObjectId(str(mirror_id))},
+                {'_id': ObjectId(str(mirror_id)), 'screen_type': {'$ne': freestreamer.SCREEN_TYPE}},
                 {'$set': {'is_active': is_active, 'status': 'active' if is_active else 'inactive'}},
             )
             if not result.matched_count:
@@ -618,6 +627,8 @@ class Superadmin(APIView):
             content = content_collection.find_one({'_id': oid})
             if not content:
                 return Response({'status_code': 404, 'status_text': 'Content not found.'}, status=404)
+            if content.get('administrator_id') == freestreamer.OWNER_ID:
+                return freestreamer.response(409, 'FreeStreamer media is managed separately.')
             for field in ('content_url', 'thumbnail_url'):
                 if content.get(field):
                     try:

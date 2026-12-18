@@ -34,6 +34,7 @@ from .models import administrators_collection, users_collection, plans_collectio
 from .editor_previews import video_preview_status
 from .google_login import authenticate_google_tenant, google_client_id, google_tenant_login_key
 from .google_mobile_login import poll_mobile_google, start_mobile_google
+from .freestreamer import SCREEN_TYPE as FREESTREAMER_SCREEN_TYPE, get_public_stream
 from .live_hls import playback_status, program_date, screen_update_status, timeline_snapshot
 from .site_analytics import get_site_analytics, record_viewer_request
 from .site_resources import assign_unassigned_resources, first_site
@@ -139,7 +140,7 @@ def display_screen(mirror_id):
 
 def live_screen_access(mirror_id):
     mirror = display_screen(mirror_id)
-    if not mirror:
+    if not mirror or mirror.get('screen_type') == FREESTREAMER_SCREEN_TYPE:
         return None, 404, 'Screen not found'
     if mirror.get('is_active') is False or str(mirror.get('status', '')).lower() in ('inactive', 'disabled'):
         return None, 423, 'Screen is inactive'
@@ -2521,7 +2522,7 @@ class Administrator(APIView):
             except Exception:
                 mirror = mirror_collection.find_one({'_id': mirror_id})
             
-            if not mirror:
+            if not mirror or mirror.get('screen_type') == FREESTREAMER_SCREEN_TYPE:
                 return Response({'status_text': 'Mirror not found', 'status_code': 404}, status=404)
             
             current_state = mirror.get('playback_state', 'playing')
@@ -2755,6 +2756,9 @@ class Mirror(APIView):
             service = request.data['service']
         else:
             return Response({'status_code': 400, 'status_text': 'Required service'}, status=400)
+
+        if service == 'GetFreeStreamer':
+            return get_public_stream(request.data.get('category'))
 
         if service == 'StartPairing':
             return start_pairing(request.data)
