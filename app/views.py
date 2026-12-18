@@ -31,6 +31,7 @@ from django.views import View
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import administrators_collection, users_collection, plans_collection, mirror_collection, sites_collection, content_collection, menu_templates_collection, menus_collection
+from .editor_previews import video_preview_status
 from .google_login import authenticate_google_tenant, google_client_id, google_tenant_login_key
 from .google_mobile_login import poll_mobile_google, start_mobile_google
 from .live_hls import playback_status, program_date, screen_update_status, timeline_snapshot
@@ -221,6 +222,7 @@ def screen_library_contents(mirror, owner_id):
 
 def with_content_preview(item):
     result = dict(item)
+    result.pop('editor_preview', None)
     preview = content_preview_url(result.get('content_url'))
     if preview:
         result['preview_url'] = preview
@@ -1710,6 +1712,21 @@ class Administrator(APIView):
                 return Response({'status_text': 'ok', 'status_code': 200, 'data': MyContent_list})
             return Response({'status_text': 'Please sign in.', 'status_code': 401}, status=401)
         
+        elif service == 'GetEditorVideoPreview':
+            login_key = request.data.get('login_key')
+            administrator = get_administrator(login_key) if isinstance(login_key, str) else None
+            if not administrator:
+                return Response({'status_text': 'Please sign in.'}, status=401)
+            content_id = request.data.get('content_id')
+            if not isinstance(content_id, str) or not ObjectId.is_valid(content_id):
+                return Response({'status_text': 'Invalid content ID.'}, status=400)
+            content = content_collection.find_one({
+                '_id': ObjectId(content_id), 'administrator_id': {'$in': administrator_ids(administrator['_id'])},
+            })
+            if not content:
+                return Response({'status_text': 'Content not found.'}, status=404)
+            return Response(video_preview_status(content), headers={'Cache-Control': 'no-store'})
+
         elif service == 'GetContentsForThisMirror':
             login_key = request.data.get('login_key')
             mirror_id = request.data.get('mirror_id')
@@ -2394,7 +2411,10 @@ class Administrator(APIView):
                     except Exception:
                         pass
                 mirror_collection.update_many(owner_query, {'$pull': {'contents': content_object_id}})
-                content_collection.delete_one({'_id': content_object_id, **owner_query})
+                deleted = content_collection.find_one_and_delete({'_id': content_object_id, **owner_query})
+                preview_key = ((deleted or {}).get('editor_preview') or {}).get('key')
+                if preview_key:
+                    delete_file_from_s3(preview_key)
                 return Response({'status_code': 200, 'status_text': 'ok'})
             return Response({'status_code': 401, 'status_text': 'invalid key'}, status=401)
 
