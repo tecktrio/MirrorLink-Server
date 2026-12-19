@@ -1,10 +1,13 @@
 """Platform-owned public HLS channels and their Superadmin controls."""
 
+import os
 from tempfile import NamedTemporaryFile
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
+from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
 from s3_config import delete_file_from_s3, upload_file_to_s3
@@ -50,10 +53,37 @@ def seed_screens():
                 raise
 
 
+PUBLIC_SCREEN_FILTER = {
+    'screen_type': SCREEN_TYPE,
+    'administrator_id': OWNER_ID,
+    'is_active': True,
+    'hls_timeline.revision': {'$exists': True},
+}
+
+
+@api_view(['GET'])
+def list_public_categories(request):
+    screens = mirror_collection.find(
+        {**PUBLIC_SCREEN_FILTER, '_id': {'$in': list(CATEGORIES.values())}},
+        {'mirror_name': 1},
+    )
+    names = {screen['_id']: screen['mirror_name'] for screen in screens}
+    viewer_url = (os.getenv('SCREENPILOT_VIEWER_URL') or 'https://screen.bigburry.com').rstrip('/')
+    categories = [
+        {
+            'slug': slug,
+            'name': names[screen_id],
+            'viewer_url': f"{viewer_url}/?{urlencode({'freestreamer': slug})}",
+        }
+        for slug, screen_id in CATEGORIES.items() if screen_id in names
+    ]
+    return response(categories=categories)
+
+
 def get_public_stream(slug):
     query = channel_query(slug)
     screen = mirror_collection.find_one(
-        {**query, 'is_active': True, 'hls_timeline.revision': {'$exists': True}},
+        {**query, **PUBLIC_SCREEN_FILTER},
         {'live_hls': 1},
     ) if query else None
     if not screen:
