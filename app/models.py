@@ -10,3 +10,4 @@ content_collection = content
 sites_collection = sites
 menu_templates_collection = menu_templates
 menus_collection = menus
+enquiries_collection = db['enquiries']

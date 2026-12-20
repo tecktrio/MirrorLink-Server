@@ -20,6 +20,7 @@ from .views import Administrator, Mirror, MirrorStreamView
 from .billing import Billing, RazorpayWebhook, BigBurryWebhook
 from .superadmin import Superadmin
 from .freestreamer import list_public_categories
+from .enquiries import SubmitEnquiry
 from .google_mobile_login import begin_mobile_google, finish_mobile_google
 
 urlpatterns = [
@@ -31,6 +32,7 @@ urlpatterns = [
     path('MirrorStream', MirrorStreamView.as_view()),
     path('Billing', Billing.as_view()),
     path('Superadmin', Superadmin.as_view()),
+    path('Enquiries', SubmitEnquiry.as_view()),
     path('BigBurryWebhook', BigBurryWebhook.as_view()),
     path('RazorpayWebhook', RazorpayWebhook.as_view()),
 ]

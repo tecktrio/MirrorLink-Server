@@ -33,7 +33,7 @@ from .models import (
     users_collection,
 )
 from .live_hls import playback_status
-from . import freestreamer
+from . import enquiries, freestreamer
 from .playlist_content import MENU_ARTWORK_FIELDS, find_playlist_content, menu_as_content
 from .site_resources import owner_references
 from .views import format_mirror_doc, serialize_doc, with_content_preview
@@ -216,6 +216,14 @@ class Superadmin(APIView):
             if not os.environ.get('SUPERADMIN_SECRET'):
                 return freestreamer.response(503, 'Configure SUPERADMIN_SECRET to manage FreeStreamer.')
             return freestreamer.manage(service, request)
+
+        if service == 'ListEnquiries':
+            if not os.environ.get('SUPERADMIN_SECRET'):
+                return Response({
+                    'status_code': 503,
+                    'status_text': 'Configure SUPERADMIN_SECRET to view enquiries.',
+                }, status=503)
+            return enquiries.list_enquiries(request)
 
         if service == 'VerifySession':
             return Response({'status_code': 200, 'status_text': 'ok', 'admin': session})
