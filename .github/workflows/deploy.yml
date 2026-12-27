@@ -1,4 +1,4 @@
-name: Build and Deploy Server
+name: Deploy Server to EC2
 
 on:
   push:
@@ -6,50 +6,18 @@ on:
       - master
   workflow_dispatch:
 
-env:
-  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
-  ECR_REPOSITORY: mirrorlink-server
-
 jobs:
-  build-and-deploy:
+  deploy:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Login to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build and push image to ECR
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
-            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Deploy to EC2
+      - name: Pull, rebuild, and restart Server on EC2
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
-          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          APP_DIR: ${{ vars.APP_DIR }}
+          ENV_FILE: ${{ vars.ENV_FILE }}
         run: |
           mkdir -p ~/.ssh
           printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
@@ -57,22 +25,27 @@ jobs:
 
           ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no "${EC2_USER}@${EC2_HOST}" bash -s <<EOF
             set -e
-            aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${REGISTRY}
-            IMAGE="${REGISTRY}/${ECR_REPOSITORY}:latest"
-            docker pull "\$IMAGE"
+            REPO_DIR="${APP_DIR:-\$HOME/mirrorlink/MirrorLink-Server}"
+            ENV_PATH="${ENV_FILE:-\$REPO_DIR/.env}"
+
+            cd "\$REPO_DIR"
+            git pull origin master
+
+            docker build -t mirrorlink-server .
 
             docker rm -f server || true
             docker run -d --name server --restart unless-stopped \
-              --env-file /opt/mirrorlink/.env \
+              --env-file "\$ENV_PATH" \
               -p 127.0.0.1:8000:8000 \
-              "\$IMAGE"
+              mirrorlink-server
 
             if docker ps -a --format '{{.Names}}' | grep -qx hls-worker; then
               docker rm -f hls-worker
               docker run -d --name hls-worker --restart unless-stopped \
-                --env-file /opt/mirrorlink/.env \
-                "\$IMAGE" python manage.py run_live_hls
+                --env-file "\$ENV_PATH" \
+                mirrorlink-server python manage.py run_live_hls
             fi
 
             docker image prune -f
           EOF
+          rm -f ~/.ssh/deploy_key
