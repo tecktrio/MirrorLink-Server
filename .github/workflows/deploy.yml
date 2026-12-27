@@ -30,7 +30,9 @@ jobs:
             ENV_PATH="${ENV_FILE:-\$REPO_DIR/.env}"
 
             cd "\$REPO_DIR"
-            git pull origin master
+            git fetch origin master
+            git reset --hard origin/master
+            git clean -fd -e .env
 
             docker build -t mirrorlink-server .
 
