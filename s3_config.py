@@ -32,6 +32,7 @@ def get_s3_client():
                 aws_access_key_id=AWS_ACCESS_KEY_ID,
                 aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
                 region_name=AWS_S3_REGION_NAME,
+                endpoint_url=f"https://s3.{AWS_S3_REGION_NAME}.amazonaws.com",
                 config=Config(signature_version="s3v4"),
             )
             return _s3_client
