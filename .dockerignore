@@ -1,0 +1,16 @@
+.git
+.github
+.gitignore
+.DS_Store
+.env
+.env.*
+*.env
+.env.local
+venv
+__pycache__
+*.py[cod]
+*$py.class
+db.sqlite3
+firebase_key.json
+client_secret*.json
+*.md
