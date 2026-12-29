@@ -1,18 +1,53 @@
-name: Deploy Server to EC2
+name: MirrorLink Server CI/CD
 
 on:
   push:
     branches:
       - master
+  pull_request:
+    branches:
+      - master
   workflow_dispatch:
 
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    environment: Production
+permissions:
+  contents: read
 
+concurrency:
+  group: mirrorlink-server-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - name: Pull, rebuild, and restart Server on EC2
+      - uses: actions/checkout@v4
+      - name: Check local and remote deployment shell syntax
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          workflow = Path(".github/workflows/deploy.yml").read_text()
+          shell = workflow.split("      - name: Deploy verified server and HLS worker to EC2\n", 1)[1].split("        run: |\n", 1)[1]
+          script = "\n".join(line[10:] for line in shell.splitlines()) + "\n"
+          remote = script.split("<<'REMOTE_SCRIPT'\n", 1)[1].rsplit("\nREMOTE_SCRIPT\n", 1)[0]
+          subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+          subprocess.run(["bash", "-n"], input=remote, text=True, check=True)
+          PY
+      - name: Validate production server image
+        run: |
+          set -euo pipefail
+          docker build -t mirrorlink-server-ci .
+          docker run --rm --entrypoint python mirrorlink-server-ci -m compileall -q /app
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: Production
+    steps:
+      - name: Deploy verified server and HLS worker to EC2
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
@@ -20,33 +55,172 @@ jobs:
           APP_DIR: ${{ vars.APP_DIR }}
           ENV_FILE: ${{ vars.ENV_FILE }}
         run: |
+          set -euo pipefail
+          if [ -z "$EC2_HOST" ] || [ -z "$EC2_USER" ] || [ -z "$EC2_SSH_KEY" ]; then
+            echo "::error::Production EC2 deployment secrets are missing."
+            exit 1
+          fi
           mkdir -p ~/.ssh
           printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
+          trap 'rm -f ~/.ssh/deploy_key' EXIT
 
-          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no "${EC2_USER}@${EC2_HOST}" bash -s <<EOF
-            set -e
-            REPO_DIR="${APP_DIR:-\$HOME/mirrorlink/MirrorLink-Server}"
-            ENV_PATH="${ENV_FILE:-\$REPO_DIR/.env}"
+          ssh_args=(-i ~/.ssh/deploy_key -o BatchMode=yes -o ConnectTimeout=25 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new)
+          remote="${EC2_USER}@${EC2_HOST}"
+          connected=0
+          for attempt in 1 2 3; do
+            if ssh "${ssh_args[@]}" "$remote" true; then
+              connected=1
+              break
+            fi
+            echo "::warning::SSH preflight failed (attempt $attempt/3)."
+            if [ "$attempt" -lt 3 ]; then sleep 10; fi
+          done
+          if [ "$connected" != 1 ]; then
+            echo "::error::EC2 SSH preflight failed before deployment. Verify EC2_HOST and inbound TCP 22 from the runner."
+            exit 1
+          fi
 
-            cd "\$REPO_DIR"
+          remote_args=$(printf '%q ' "$APP_DIR" "$ENV_FILE" "$GITHUB_SHA")
+          ssh "${ssh_args[@]}" "$remote" "bash -s -- $remote_args" <<'REMOTE_SCRIPT'
+            set -euo pipefail
+            REPO_DIR="${1:-$HOME/mirrorlink/MirrorLink-Server}"
+            ENV_PATH="${2:-$REPO_DIR/.env}"
+            DEPLOY_SHA="$3"
+            image="mirrorlink-server:${DEPLOY_SHA:0:12}"
+            cd "$REPO_DIR"
+            [ -r "$ENV_PATH" ] || { echo "Production environment file is missing or unreadable."; exit 1; }
+            exec 9>"$HOME/.mirrorlink-server-deploy.lock"
+            flock -n 9 || { echo "Another server deployment is already running."; exit 1; }
+
+            # Do not overwrite production's local checkout or environment file.
             git fetch origin master
-            git reset --hard origin/master
-            git clean -fd -e .env
+            git merge-base --is-ancestor "$DEPLOY_SHA" origin/master
+            if ! git diff --quiet || ! git diff --cached --quiet; then
+              echo "Production checkout contains local tracked changes; reconcile them before building a replacement."
+              exit 1
+            fi
+            build_dir=$(mktemp -d)
+            suffix="rollback-${DEPLOY_SHA:0:12}-$(date +%s)"
+            committed=0
+            declare -A old_running old_moved old_stopped new_attempted network
+            bind="127.0.0.1:8000:8000"
 
-            docker build -t mirrorlink-server .
+            cleanup() {
+              rc=$?
+              trap - EXIT HUP INT TERM
+              set +e
+              if [ "$committed" != 1 ]; then
+                for name in hls-worker server; do
+                  if [ "${new_attempted[$name]:-0}" = 1 ]; then docker rm -f "$name" >/dev/null; fi
+                done
+                for name in server hls-worker; do
+                  if [ "${old_moved[$name]:-0}" = 1 ]; then
+                    docker rename "$name-$suffix" "$name" || echo "Rollback rename failed for $name; inspect the preserved container."
+                  fi
+                  if [ "${old_stopped[$name]:-0}" = 1 ]; then
+                    docker start "$name" >/dev/null || echo "Rollback start failed for $name."
+                  fi
+                done
+              fi
+              rm -rf -- "$build_dir"
+              exit "$rc"
+            }
+            trap cleanup EXIT
+            trap 'exit 129' HUP
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
 
-            docker rm -f server || true
-            docker run -d --name server --restart unless-stopped \
-              --env-file "\$ENV_PATH" \
-              -p 127.0.0.1:8000:8000 \
-              mirrorlink-server
+            git archive "$DEPLOY_SHA" | tar -x -C "$build_dir"
+            docker build -t "$image" "$build_dir"
 
-            docker rm -f hls-worker || true
-            docker run -d --name hls-worker --restart unless-stopped \
-              --env-file "\$ENV_PATH" \
-              mirrorlink-server python manage.py run_live_hls
+            # Verify ownership and configuration before stopping anything.
+            mapfile -t owners < <(docker ps --format '{{.Names}}|{{.Ports}}' | grep -E ':8000->' || true)
+            if [ "${#owners[@]}" -gt 1 ] || { [ "${#owners[@]}" -eq 1 ] && [[ "${owners[0]}" != server\|* ]]; }; then
+              echo "Port 8000 is owned by an unexpected container; refusing to replace it."
+              exit 1
+            fi
+            if [ "${#owners[@]}" -eq 0 ] && command -v ss >/dev/null && [ -n "$(ss -H -ltn 'sport = :8000' 2>/dev/null)" ]; then
+              echo "Port 8000 is already in use by a host process; refusing to replace it."
+              exit 1
+            fi
+            for name in server hls-worker; do
+              if docker container inspect "$name" >/dev/null 2>&1; then
+                old_image=$(docker inspect --format '{{.Config.Image}}' "$name")
+                case "$old_image" in
+                  mirrorlink-server|mirrorlink-server:*) ;;
+                  *) echo "Unexpected image for $name; refusing to replace it."; exit 1 ;;
+                esac
+                if [ "$(docker inspect --format '{{len .Mounts}}' "$name")" != 0 ]; then
+                  echo "$name has mounted files or volumes; preserve those before replacement."
+                  exit 1
+                fi
+                network[$name]=$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$name")
+                if [[ "${network[$name]}" == host || "${network[$name]}" == container:* || "${network[$name]}" == none ]] || [ "$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$name")" != 1 ]; then
+                  echo "$name uses a special or multiple network configuration; refusing to replace it."
+                  exit 1
+                fi
+                if [ "$name" = server ]; then
+                  mapfile -t bindings < <(docker inspect --format '{{range $port,$entries := .HostConfig.PortBindings}}{{range $entries}}{{$port}}|{{.HostIp}}|{{.HostPort}}{{"\n"}}{{end}}{{end}}' "$name" | sed '/^$/d')
+                  [ "${#bindings[@]}" -eq 1 ] || { echo "Unexpected server port bindings."; exit 1; }
+                  IFS='|' read -r container_port host_ip host_port <<< "${bindings[0]}"
+                  [ "$container_port" = 8000/tcp ] && [ "$host_port" = 8000 ] || { echo "Unexpected server port mapping."; exit 1; }
+                  case "$host_ip" in
+                    127.0.0.1) bind="127.0.0.1:8000:8000" ;;
+                    ''|0.0.0.0) bind="8000:8000" ;;
+                    *) echo "Unexpected server bind address."; exit 1 ;;
+                  esac
+                elif [ "$(docker inspect --format '{{len .HostConfig.PortBindings}}' "$name")" != 0 ]; then
+                  echo "HLS worker has unexpected published ports."
+                  exit 1
+                fi
+                old_running[$name]=$(docker inspect --format '{{.State.Running}}' "$name")
+              fi
+            done
 
-            docker image prune -f
-          EOF
-          rm -f ~/.ssh/deploy_key
+            # Preserve both original containers until both replacements pass checks.
+            for name in hls-worker server; do
+              if [ -n "${old_running[$name]:-}" ]; then
+                if [ "${old_running[$name]}" = true ]; then
+                  docker stop "$name"
+                  old_stopped[$name]=1
+                fi
+                docker rename "$name" "$name-$suffix"
+                old_moved[$name]=1
+              fi
+            done
+
+            server_args=(--name server --restart unless-stopped --env-file "$ENV_PATH" -p "$bind")
+            if [ -n "${network[server]:-}" ] && [ "${network[server]}" != default ]; then server_args+=(--network "${network[server]}"); fi
+            new_attempted[server]=1
+            docker run -d "${server_args[@]}" "$image"
+            healthy=0
+            for i in $(seq 1 30); do
+              if [ "$(docker inspect --format '{{.State.Running}}' server)" = true ]; then
+                status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: screenpilot.bigburry.com' http://127.0.0.1:8000/admin/login/ || true)
+                if [[ "$status" =~ ^[23][0-9][0-9]$ ]]; then healthy=1; break; fi
+              fi
+              sleep 2
+            done
+            [ "$healthy" = 1 ] || { echo "New server failed HTTP readiness; rolling back."; exit 1; }
+
+            worker_args=(--name hls-worker --restart unless-stopped --env-file "$ENV_PATH")
+            if [ -n "${network[hls-worker]:-}" ] && [ "${network[hls-worker]}" != default ]; then worker_args+=(--network "${network[hls-worker]}"); fi
+            new_attempted[hls-worker]=1
+            docker run -d "${worker_args[@]}" "$image" python manage.py run_live_hls
+            for i in $(seq 1 6); do
+              sleep 5
+              [ "$(docker inspect --format '{{.State.Running}}|{{.RestartCount}}' hls-worker)" = 'true|0' ] || { echo "HLS worker failed process stability; rolling back."; exit 1; }
+              [ "$(docker inspect --format '{{.State.Running}}|{{.RestartCount}}' server)" = 'true|0' ] || { echo "Server failed process stability; rolling back."; exit 1; }
+            done
+            status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -H 'Host: screenpilot.bigburry.com' http://127.0.0.1:8000/admin/login/ || true)
+            [[ "$status" =~ ^[23][0-9][0-9]$ ]] || { echo "Final server readiness failed; rolling back."; exit 1; }
+
+            committed=1
+            for name in server hls-worker; do
+              if [ "${old_moved[$name]:-0}" = 1 ]; then
+                docker rm "$name-$suffix" || echo "Previous $name retained for manual cleanup."
+              fi
+            done
+            echo "MirrorLink server HTTP readiness and HLS worker process checks passed."
+          REMOTE_SCRIPT
