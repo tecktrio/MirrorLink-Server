@@ -221,18 +221,40 @@ def screen_library_contents(mirror, owner_id):
             if (item := find_playlist_content(ObjectId(cid), owner_id, owned_only=True))]
 
 
+def signed_storage_fallback(url, primary):
+    # CDN delivery remains preferred; failure to construct a fallback must not
+    # prevent an otherwise valid media response.
+    try:
+        fallback = content_preview_url(url, use_cdn=False)
+        return fallback if fallback and fallback != primary else None
+    except Exception:
+        return None
+
+
+def thumbnail_delivery_fields(item):
+    raw_thumb = item.get('thumbnail_url')
+    if not raw_thumb:
+        ensure_content_thumbnail_async(item)
+        return {}
+    signed_thumb = content_preview_url(raw_thumb)
+    fields = {'thumbnail_url': signed_thumb or raw_thumb}
+    if signed_thumb:
+        fallback = signed_storage_fallback(raw_thumb, signed_thumb)
+        if fallback:
+            fields['thumbnail_fallback_url'] = fallback
+    return fields
+
+
 def with_content_preview(item):
     result = dict(item)
     result.pop('editor_preview', None)
     preview = content_preview_url(result.get('content_url'))
     if preview:
         result['preview_url'] = preview
-    raw_thumb = result.get('thumbnail_url')
-    if raw_thumb:
-        signed_thumb = content_preview_url(raw_thumb)
-        result['thumbnail_url'] = signed_thumb or raw_thumb
-    else:
-        ensure_content_thumbnail_async(result)
+        fallback = signed_storage_fallback(result.get('content_url'), preview)
+        if fallback:
+            result['preview_fallback_url'] = fallback
+    result.update(thumbnail_delivery_fields(result))
     return result
 
 
@@ -1713,6 +1735,27 @@ class Administrator(APIView):
                 return Response({'status_text': 'ok', 'status_code': 200, 'data': MyContent_list})
             return Response({'status_text': 'Please sign in.', 'status_code': 401}, status=401)
         
+        elif service == 'GetTimelineThumbnails':
+            login_key = request.data.get('login_key')
+            administrator = get_administrator(login_key) if isinstance(login_key, str) else None
+            if not administrator:
+                return Response({'status_text': 'Please sign in.'}, status=401)
+            content_ids = request.data.get('content_ids')
+            if (not isinstance(content_ids, list) or len(content_ids) > 50 or
+                    any(not isinstance(cid, str) or not ObjectId.is_valid(cid) for cid in content_ids)):
+                return Response({'status_text': 'Invalid content IDs.'}, status=400)
+            query = {
+                '_id': {'$in': [ObjectId(cid) for cid in set(content_ids)]},
+                'administrator_id': {'$in': administrator_ids(administrator['_id'])},
+            }
+            data = []
+            for content in content_collection.find(query, {
+                'thumbnail_url': 1, 'content_url': 1, 'content_format': 1,
+            }):
+                fields = thumbnail_delivery_fields(content)
+                data.append({'_id': str(content['_id']), 'content_url': content.get('content_url'), **fields})
+            return Response({'data': data}, headers={'Cache-Control': 'no-store'})
+
         elif service == 'GetEditorVideoPreview':
             login_key = request.data.get('login_key')
             administrator = get_administrator(login_key) if isinstance(login_key, str) else None
