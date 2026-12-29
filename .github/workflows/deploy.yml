@@ -42,12 +42,10 @@ jobs:
               -p 127.0.0.1:8000:8000 \
               mirrorlink-server
 
-            if docker ps -a --format '{{.Names}}' | grep -qx hls-worker; then
-              docker rm -f hls-worker
-              docker run -d --name hls-worker --restart unless-stopped \
-                --env-file "\$ENV_PATH" \
-                mirrorlink-server python manage.py run_live_hls
-            fi
+            docker rm -f hls-worker || true
+            docker run -d --name hls-worker --restart unless-stopped \
+              --env-file "\$ENV_PATH" \
+              mirrorlink-server python manage.py run_live_hls
 
             docker image prune -f
           EOF

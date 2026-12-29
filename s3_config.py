@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from dotenv import load_dotenv
+from functools import lru_cache
 import mimetypes
 import threading
 import time
@@ -70,10 +71,41 @@ def stored_object_key(url, prefixes):
     return key
 
 
-def content_preview_url(url, prefixes=('contents/', 'thumbnails/')):
+@lru_cache(maxsize=1)
+def _media_cdn_delivery():
+    for prefix in ('MEDIA', 'QR', 'HLS'):
+        endpoint = os.getenv(f'MIRRORLINK_{prefix}_CDN_URL', '').strip()
+        if not endpoint:
+            continue
+        from app.cloudfront import cloudfront_endpoint, cloudfront_signer
+        endpoint = cloudfront_endpoint(endpoint, f'MIRRORLINK_{prefix}_CDN_URL')
+        key_id = os.getenv(f'MIRRORLINK_{prefix}_CDN_KEY_ID', '').strip()
+        key_file = os.getenv(f'MIRRORLINK_{prefix}_CDN_KEY_FILE', '').strip()
+        if bool(key_id) != bool(key_file):
+            raise ValueError(f'MIRRORLINK_{prefix}_CDN requires both KEY_ID and KEY_FILE when signing.')
+        signer = cloudfront_signer(key_id, key_file) if key_id and key_file else None
+        return endpoint, signer
+    if AWS_S3_CUSTOM_DOMAIN:
+        from app.cloudfront import cloudfront_endpoint
+        domain = AWS_S3_CUSTOM_DOMAIN.strip()
+        endpoint = domain if domain.startswith('https://') else f'https://{domain}'
+        return cloudfront_endpoint(endpoint, 'AWS_S3_CUSTOM_DOMAIN'), None
+    return None
+
+
+def content_preview_url(url, prefixes=('contents/', 'thumbnails/'), use_cdn=True):
     key = stored_object_key(url, prefixes)
     if key is None:
         return None
+    if use_cdn:
+        try:
+            delivery = _media_cdn_delivery()
+        except (OSError, ValueError, TypeError):
+            delivery = None
+        if delivery:
+            from app.cloudfront import cloudfront_url
+            endpoint, signer = delivery
+            return cloudfront_url(endpoint, signer, key, 3600)
     bucket = AWS_STORAGE_BUCKET_NAME
     now = time.monotonic()
     with _presigned_cache_lock:

@@ -363,7 +363,7 @@ def public_folder(id_):
         if entry:
             url = entry['url']
             prefixes = ('contents/',) if entry['kind'] == 'media' else ('menus/',)
-            signed = content_preview_url(url, prefixes=prefixes)
+            signed = content_preview_url(url, prefixes=prefixes, use_cdn=False)
             item = {**entry, 'url': signed or url}
             if delivery and (key := stored_object_key(url, prefixes)):
                 endpoint, signer = delivery
