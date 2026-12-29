@@ -29,7 +29,10 @@ def cloudfront_signer(key_id, key_file):
 
 
 def cloudfront_url(endpoint, signer, key, lifetime):
+    url = f'{endpoint}/{quote(key)}'
+    if signer is None:
+        return url
     return signer.generate_presigned_url(
-        f'{endpoint}/{quote(key)}',
+        url,
         date_less_than=datetime.now(timezone.utc) + timedelta(seconds=lifetime),
     )

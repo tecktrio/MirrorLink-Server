@@ -27,11 +27,12 @@ def segment_delivery():
     endpoint = cloudfront_endpoint(endpoint, 'MIRRORLINK_HLS_CDN_URL')
     key_id = os.getenv('MIRRORLINK_HLS_CDN_KEY_ID', '').strip()
     key_file = os.getenv('MIRRORLINK_HLS_CDN_KEY_FILE', '').strip()
-    screens = frozenset(os.getenv('MIRRORLINK_HLS_CDN_SCREENS', '').split())
-    if not key_id or not key_file or not screens:
-        raise ValueError('CloudFront segment delivery requires a public key ID, private key file, and screen IDs or *.')
+    screens = frozenset(os.getenv('MIRRORLINK_HLS_CDN_SCREENS', '*').split()) or frozenset(['*'])
+    if bool(key_id) != bool(key_file):
+        raise ValueError('Signed CloudFront segment delivery requires both a public key ID and private key file.')
 
-    return endpoint, cloudfront_signer(key_id, key_file), screens
+    signer = cloudfront_signer(key_id, key_file) if key_id and key_file else None
+    return endpoint, signer, screens
 
 def segment_url(key, lifetime, mirror_id):
     endpoint, signer, screens = segment_delivery()

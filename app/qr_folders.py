@@ -44,9 +44,10 @@ def qr_media_delivery():
         endpoint = cloudfront_endpoint(endpoint, 'MIRRORLINK_QR_CDN_URL')
         key_id = os.getenv('MIRRORLINK_QR_CDN_KEY_ID', '').strip()
         key_file = os.getenv('MIRRORLINK_QR_CDN_KEY_FILE', '').strip()
-        if not key_id or not key_file:
-            raise ValueError('QR media CDN requires a public key ID and private key file.')
-        return endpoint, cloudfront_signer(key_id, key_file)
+        if bool(key_id) != bool(key_file):
+            raise ValueError('Signed QR media CDN requires both a public key ID and private key file.')
+        signer = cloudfront_signer(key_id, key_file) if key_id and key_file else None
+        return endpoint, signer
     except (OSError, ValueError, TypeError):
         logger.exception('QR media CDN configuration is invalid. Using S3 delivery.')
         return None
