@@ -125,7 +125,8 @@ def _backfill_thumbnail(content_id, source_url, content_format):
     cid = str(content_id)
     thumb_url = None
     try:
-        signed = content_preview_url(source_url) or source_url
+        # FFmpeg must read a trusted storage URL; CDN delivery is for viewers.
+        signed = content_preview_url(source_url, use_cdn=False) or source_url
         thumb_url = create_and_store_thumbnail(cid, signed, content_format=content_format, timeout=25)
         if thumb_url and ObjectId.is_valid(cid):
             content_collection.update_one(
